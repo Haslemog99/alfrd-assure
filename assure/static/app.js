@@ -314,6 +314,11 @@ function sourceLink(client, path, label = "Open original file") {
   link.rel = "noopener";
   return link;
 }
+function configurationEvidence(client, ref) {
+  const path = ref.split("#")[0];
+  return path === "firm/deadlines-tracker.xlsx"
+    ? document.createTextNode(ref) : sourceLink(client, path, ref);
+}
 function sourceDetails(client, record) {
   return details(record.source.file + " · " + record.source.locator,
     el("small", [record.description, record.source.origin, record.source.limitation].filter(Boolean).join(" · ")),
@@ -397,7 +402,7 @@ async function inspect(client, id) {
   const inputs = collection("Direct calculation inputs", data.records.filter((r) => inputIds.has(r.id)), (r) => sourceDetails(client, r));
   const sources = collection(data.figure ? "Related finding evidence" : "Original sources",
     data.records.filter((r) => !inputIds.has(r.id)), (r) => sourceDetails(client, r));
-  const config = collection("Configuration evidence", data.configuration_refs, (ref) => sourceLink(client, ref.split("#")[0], ref));
+  const config = collection("Configuration evidence", data.configuration_refs, (ref) => configurationEvidence(client, ref));
   const graph = collection("Graph relationships", data.relationships, (r) => el("p", (r.from_label || r.from) + " → " + r.relationship + " → " + (r.to_label || r.to)));
   const intro = data.figure
     ? el("p", money(data.figure.amount) + " · " + data.figure.derivation)
@@ -418,7 +423,7 @@ function impactView(impact, client = selected) {
   const evidenceList = (label, ids) => collection(label, ids, (id) => {
     const node = el("p", "", "evidence-list");
     node.append(impact.record_labels[id] ? traceButton(impact.record_labels[id], client, id, "link", label)
-      : sourceLink(client, id.split("#")[0], id));
+      : configurationEvidence(client, id));
     if (impact.record_labels[id]) node.append(el("small", id));
     return node;
   }, (id) => (impact.record_labels[id] || "") + " " + id);

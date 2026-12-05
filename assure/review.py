@@ -252,8 +252,7 @@ def document_review(records):
                            "referenced_message": parent.source.original_reference},
                           "This client forward references the original payment-change message. "
                           "It is not independent confirmation of the supplier or the payment details.",
-                          "Review the original finding and contact the supplier via an established channel.",
-                          question="Can you verify the original supplier request via an independently established contact?")
+                          "Review the original finding and contact the supplier via an established channel.")
             continue
         if not PAYMENT_CHANGE.search(text):
             continue
