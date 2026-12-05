@@ -153,7 +153,7 @@ class Assurance:
                 pack, client, f"clients/{slug}/", excluded,
                 register=lambda path, data: self.register(slug, path, sha256(data).hexdigest(), None))
             loaded = self.loaded(slug)
-            for path in sorted(loaded):
+            for path in loaded:
                 if path == DEMO_BANK or path.startswith(f"this-week/{slug}/"):
                     with ZipFile(self.pack) as archive:
                         data = archive.read(path)
@@ -162,22 +162,35 @@ class Assurance:
                     data = (self.uploads / loaded[path]["upload_key"]).read_bytes()
                     origin = "uploaded; source not authenticated"
                 digest = sha256(data).hexdigest()
-                if self.duplicate_source(slug, path, digest) is not None:
+                parsed, rejected, existing = self.read_source(client, path, data, origin, digest)
+                if existing is not None:
                     continue
-                reader = Reader(client, path, data, origin)
-                records.extend(reader.rows())
+                records.extend(parsed)
                 self.register(slug, path, digest, loaded[path]["upload_key"])
-                quarantine.extend(reader.quarantine)
+                quarantine.extend(rejected)
             self.evaluate(client, records, quarantine)
 
     def loaded(self, client):
         return {event["path"]: event for event in self.events
                 if event["client"] == client and event["type"] == "evidence"}
 
-    def duplicate_source(self, slug, path, digest):
+    def read_source(self, client, path, data, origin, digest):
+        slug = client.id
         if path in self.sources[slug]:
-            return path
-        return self.source_hashes[slug].get((digest, Path(path).suffix.lower()))
+            return [], [], path
+        suffix = Path(path).suffix.lower()
+        existing = self.source_hashes[slug].get((digest, suffix))
+        fixture_prefix = f"this-week/{slug}/"
+        if existing is not None and not (
+            not client.workflows and suffix in {".csv", ".json"} and
+            path.startswith(fixture_prefix) and existing.startswith(fixture_prefix)
+        ):
+            return [], [], existing
+        reader = Reader(client, path, data, origin)
+        parsed = list(reader.rows())
+        if existing is not None and (reader.quarantine or not parsed or any(r.kind != "bank" for r in parsed)):
+            return [], [], existing
+        return parsed, reader.quarantine, None
 
     def register(self, slug, path, digest, upload_key):
         self.sources[slug][path] = upload_key
@@ -251,14 +264,13 @@ class Assurance:
         attached = []
         for path, data, origin, key in sources:
             digest = key or sha256(data).hexdigest()
-            existing = self.duplicate_source(slug, path, digest)
+            parsed, rejected, existing = self.read_source(before.client, path, data, origin, digest)
             if existing is not None:
                 duplicates.append({"file": path, "existing": existing})
                 attached.append(existing)
                 continue
-            reader = Reader(before.client, path, data, origin)
-            records.extend(reader.rows())
-            quarantine.extend(reader.quarantine)
+            records.extend(parsed)
+            quarantine.extend(rejected)
             if key:
                 (self.uploads / key).write_bytes(data)
             self.append({"type": "evidence", "client": slug, "path": path, "upload_key": key, "origin": origin})
