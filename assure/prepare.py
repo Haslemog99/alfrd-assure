@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import re
 
-from .ingest import bank_account
+from .ingest import authenticated, bank_account
 from .models import Client, Figure, Period, Record
 
 
@@ -31,7 +31,7 @@ def figure(key, label, amount, records, derivation, scope) -> Figure:
 
 def stripe_credits(client: Client, records: list[Record]) -> list[Record]:
     account = bank_account(client.sort_code or "", client.account_number or "")
-    return [r for r in records if account and r.kind == "bank" and r.amount and r.amount > 0
+    return [r for r in records if account and r.kind == "bank" and authenticated(r) and r.amount and r.amount > 0
             and r.currency == "GBP" and r.values.get("account") == account
             and r.description.strip().casefold() == STRIPE_DESCRIPTOR]
 

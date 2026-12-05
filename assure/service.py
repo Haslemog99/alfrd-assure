@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -12,7 +13,7 @@ from zipfile import ZipFile
 import networkx as nx
 
 from .graph import build_graph, trace
-from .ingest import PACK, Reader, TrackedFiling, client_configs, load_sources, tracked_filings
+from .ingest import PACK, PACK_EVIDENCE, UPLOAD_ORIGIN, Reader, TrackedFiling, client_configs, load_sources, tracked_filings
 from .models import Client, Figure, Finding, Outcome, Period, Quarantine, Record, utcnow
 from .prepare import prepare
 from .review import POLICIES, gate, review
@@ -54,8 +55,19 @@ def assess(client, period, records, quarantine, tracked=None):
     return Snapshot(client, period, sorted_records, quarantine, figures, findings, tracked)
 
 
+def evidence_delta(before, after, files):
+    added, removed = sorted(set(after) - set(before)), sorted(set(before) - set(after))
+    parts = []
+    for verb, group in (("added", added), ("removed", removed)):
+        if group:
+            by_file = Counter(files.get(e, e) for e in group)
+            parts.append(f"{len(group)} evidence item(s) {verb}: " + ", ".join(f"{n} from {f}" for f, n in sorted(by_file.items())))
+    return "; ".join(parts) + "." if parts else "Evidence unchanged; the derived value or assessment changed."
+
+
 def changes(before: Snapshot, after: Snapshot, new: list[Record]):
     new_ids = {r.id for r in new}
+    files = {r.id: r.source.file for r in before.records + after.records}
     changed, unchanged = [], []
     for key in sorted(set(before.figures) | set(after.figures)):
         a, b = before.figures.get(key), after.figures.get(key)
@@ -64,7 +76,7 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
                 "current": str(b.amount) if b and b.amount is not None else None,
                 "previous_evidence": a.evidence if a else (), "new_evidence": b.evidence if b else ()}
         if a != b:
-            item["reason"] = (b or a).derivation
+            item["reason"] = f"{(b or a).derivation} {evidence_delta(item['previous_evidence'], item['new_evidence'], files)}"
             changed.append(item)
         else:
             item["reason"] = "New source rows do not change this derivation."
@@ -82,7 +94,9 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
         updated.append({"id": key, "label": (b or a).label, "previous": old_outcome, "current": new_outcome,
                         "opened": new_open and not old_open, "resolved": old_open and not new_open,
                         "previous_evidence": a.evidence if a else (), "new_evidence": b.evidence if b else (),
-                        "reason": b.explanation if b else "The finding no longer applies to current source records."})
+                        "reason": (f"{old_outcome or 'New'} -> {new_outcome}. " if old_outcome != new_outcome else "") +
+                                  (b.explanation if b else "The finding no longer applies to current source records.") + " " +
+                                  evidence_delta(a.evidence if a else (), b.evidence if b else (), files)})
     affected = set()
     if after.graph:
         for node in new_ids & set(after.graph):
@@ -96,6 +110,10 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
             "direct_dependencies": sorted(n for n in affected if n.startswith("figure:") or n in new_findings),
             "source_files": sorted({r.source.file for r in new}), "previous_status": gate(before.findings),
             "current_status": gate(after.findings)}
+
+
+def superseded(path, trusted):
+    return Quarantine(file=path, reason=f"Unauthenticated copy of {trusted}; superseded by the authenticated source")
 
 
 def queue(snapshots):
@@ -137,7 +155,7 @@ class Assurance:
         self.log = directory / "decisions.jsonl"
         self.uploads = directory / "evidence"
         self.uploads.mkdir(exist_ok=True)
-        self.events = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        self.events = [json.loads(line) for line in self.log.read_text(encoding="utf-8").split("\n") if line] if self.log.exists() else []
         with ZipFile(pack) as archive:
             self.clients = client_configs(archive)
             self.tracked_filings = tracked_filings(archive, DEMO_DATE)
@@ -155,14 +173,19 @@ class Assurance:
                 pack, client, f"clients/{slug}/", excluded,
                 register=lambda path, data: self.register(slug, path, sha256(data).hexdigest(), None))
             loaded = self.loaded(slug)
+            replaced = {e["path"]: e["by"] for e in self.events if e["client"] == slug and e["type"] == "superseded"}
             for path in loaded:
+                if path in replaced:
+                    self.sources[slug][path] = loaded[path]["upload_key"]
+                    quarantine.append(superseded(path, replaced[path]))
+                    continue
                 if path == DEMO_BANK or path.startswith(f"this-week/{slug}/"):
                     with ZipFile(self.pack) as archive:
                         data = archive.read(path)
-                    origin = "challenge pack"
+                    origin = PACK_EVIDENCE
                 else:
                     data = (self.uploads / loaded[path]["upload_key"]).read_bytes()
-                    origin = "uploaded; source not authenticated"
+                    origin = UPLOAD_ORIGIN
                 digest = sha256(data).hexdigest()
                 parsed, rejected, existing = self.read_source(client, path, data, origin, digest)
                 self.register(slug, path, digest, loaded[path]["upload_key"])
@@ -195,6 +218,14 @@ class Assurance:
         if existing is not None and (reader.quarantine or not parsed or any(r.kind != "bank" for r in parsed)):
             return [], [], existing
         return parsed, reader.quarantine, None
+
+    def untrusted_copy(self, slug, path, digest, origin):
+        key = (digest, Path(path).suffix.lower())
+        existing = self.source_hashes[slug].get(key)
+        if origin == UPLOAD_ORIGIN or existing is None or path in self.sources[slug] or not self.sources[slug].get(existing):
+            return None
+        del self.source_hashes[slug][key]
+        return existing
 
     def register(self, slug, path, digest, upload_key):
         self.sources[slug][path] = upload_key
@@ -266,8 +297,14 @@ class Assurance:
         records, quarantine = [], []
         duplicates, ingested = [], []
         attached = []
+        prior_records = list(before.records)
         for path, data, origin, key in sources:
-            digest = key or sha256(data).hexdigest()
+            digest = sha256(data).hexdigest()
+            copy = self.untrusted_copy(slug, path, digest, origin)
+            if copy:
+                prior_records = [r for r in prior_records if r.source.file != copy]
+                quarantine.append(superseded(copy, path))
+                self.append({"type": "superseded", "client": slug, "path": copy, "by": path})
             parsed, rejected, existing = self.read_source(before.client, path, data, origin, digest)
             if existing is not None:
                 duplicates.append({"file": path, "existing": existing})
@@ -286,7 +323,7 @@ class Assurance:
             for path in dict.fromkeys(attached):
                 if path not in prior:
                     self.append({"type": "attachment", "client": slug, "path": path, "finding_id": finding_id})
-        after = (self.evaluate(before.client, before.records + records, before.quarantine + quarantine)
+        after = (self.evaluate(before.client, prior_records + records, before.quarantine + quarantine)
                  if ingested or finding_id is not None else before)
         impact = changes(before, after, records)
         impact["quarantine"] = [q.model_dump() for q in quarantine]

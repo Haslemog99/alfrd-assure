@@ -5,6 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from email import policy
 from email.parser import BytesParser
+from email.utils import parseaddr
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
@@ -20,6 +21,8 @@ from .models import Client, Period, Quarantine, Record, Source, digest
 
 PACK = Path(__file__).resolve().parents[1] / "data/keane-keith-pack-full.zip"
 PACK_EVIDENCE = "challenge pack"
+UPLOAD_ORIGIN = "uploaded; source not authenticated"
+READER_ERRORS = (ValueError, KeyError, TypeError, AttributeError, InvalidOperation, csv.Error, OSError, LookupError)
 WORKFLOWS = {
     "larkhall": ("stripe", "market_vat"),
 }
@@ -74,7 +77,12 @@ def iso(value: str) -> date:
 
 
 def money(value: str) -> Decimal:
-    amount = Decimal(value.replace("£", "").replace(",", "").strip())
+    if not isinstance(value, str):
+        raise ValueError("Amount must be a decimal string")
+    text = value.replace("£", "").strip()
+    if "," in text and not re.fullmatch(r"[-+]?\d{1,3}(,\d{3})+(\.\d*)?", text):
+        raise ValueError(f"Ambiguous amount grouping: {value!r}")
+    amount = Decimal(text.replace(",", ""))
     if not amount.is_finite():
         raise ValueError("Non-finite amount")
     if amount and not -18 <= amount.adjusted() < 18:
@@ -84,6 +92,10 @@ def money(value: str) -> Decimal:
 
 def normalized(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def authenticated(record: Record) -> bool:
+    return record.source.origin != UPLOAD_ORIGIN
 
 
 def bank_account(sort_code: str, number: str) -> str | None:
@@ -153,48 +165,59 @@ class Reader:
     def rows(self) -> Iterator[Record]:
         suffix = PurePosixPath(self.path).suffix.lower()
         try:
-            if suffix == ".csv":
-                yield from self.csv_rows()
-            elif suffix == ".json":
-                yield from self.json_rows()
-            elif suffix == ".eml":
-                mail = BytesParser(policy=policy.default).parsebytes(self.data)
-                body = mail.get_body(preferencelist=("plain", "html"))
-                if body is None:
-                    raise ValueError("No readable message body")
-                reference = str(mail.get("Message-ID", "")) or None
-                yield self.record("message", "communication",
-                                  {"headers": dict(mail.items()), "text": body.get_content(),
-                                   "attachments": [a.get_filename() for a in mail.iter_attachments()]},
-                                  reference=reference, description=str(mail.get("Subject", "")),
-                                  limitation="Unverified email; attachments not interpreted")
-            elif suffix == ".pdf":
-                pdf = PdfReader(BytesIO(self.data))
-                for i, page in enumerate(pdf.pages, 1):
-                    try:
-                        text = page.extract_text()
-                        if not text.strip():
-                            raise ValueError("No extractable text; OCR is not enabled")
-                        yield self.record(f"page {i}", "document", {"text": text},
-                                          limitation="Text only; amounts not automatically certified")
-                    except Exception as exc:
-                        self.reject(str(exc), f"page {i}")
-            elif suffix in (".txt", ".md"):
-                yield self.record("text", "communication" if suffix == ".txt" else "document",
-                                  {"text": self.data.decode("utf-8-sig")},
-                                  limitation="Text only; statements are not verified")
-            else:
-                self.reject(f"Unsupported file format: {suffix or 'none'}")
-        except (ValueError, KeyError, TypeError, InvalidOperation, csv.Error, OSError, LookupError) as exc:
-            self.reject(str(exc))
+            records = list(self.parse(suffix))
+        except RecursionError:
+            self.reject("File structure is nested too deeply to read safely")
+            return iter(())
+        except READER_ERRORS as exc:
+            self.reject(str(exc) or exc.__class__.__name__)
+            return iter(())
         except Exception as exc:
-            if suffix != ".pdf":
-                raise
-            self.reject(f"PDF extraction failed: {exc}")
+            self.reject(f"{'PDF extraction' if suffix == '.pdf' else 'Reader'} failed: {exc.__class__.__name__}: {exc}")
+            return iter(())
+        return iter(records)
+
+    def parse(self, suffix: str) -> Iterator[Record]:
+        if suffix == ".csv":
+            yield from self.csv_rows()
+        elif suffix == ".json":
+            yield from self.json_rows()
+        elif suffix == ".eml":
+            mail = BytesParser(policy=policy.default).parsebytes(self.data)
+            if mail.defects or not parseaddr(str(mail.get("From", "")))[1]:
+                raise ValueError("Not a readable email: missing sender or malformed headers")
+            body = mail.get_body(preferencelist=("plain", "html"))
+            if body is None:
+                raise ValueError("No readable message body")
+            reference = str(mail.get("Message-ID", "")) or None
+            yield self.record("message", "communication",
+                              {"headers": dict(mail.items()), "text": body.get_content(),
+                               "attachments": [a.get_filename() for a in mail.iter_attachments()]},
+                              reference=reference, description=str(mail.get("Subject", "")),
+                              limitation="Unverified email; attachments not interpreted")
+        elif suffix == ".pdf":
+            pdf = PdfReader(BytesIO(self.data))
+            for i, page in enumerate(pdf.pages, 1):
+                try:
+                    text = page.extract_text()
+                    if not text.strip():
+                        raise ValueError("No extractable text; OCR is not enabled")
+                    yield self.record(f"page {i}", "document", {"text": text},
+                                      limitation="Text only; amounts not automatically certified")
+                except Exception as exc:
+                    self.reject(str(exc), f"page {i}")
+        elif suffix in (".txt", ".md"):
+            yield self.record("text", "communication" if suffix == ".txt" else "document",
+                              {"text": self.data.decode("utf-8-sig")},
+                              limitation="Text only; statements are not verified")
+        else:
+            self.reject(f"Unsupported file format: {suffix or 'none'}")
 
     def csv_rows(self) -> Iterator[Record]:
         data = csv.DictReader(StringIO(self.data.decode("utf-8-sig"), newline=""), strict=True)
         columns = {normalized(x): x for x in data.fieldnames or ()}
+        if len(columns) != len(data.fieldnames or ()):
+            raise ValueError("Duplicate column headers make amounts ambiguous")
 
         def pick(*aliases: str) -> str | None:
             return next((columns[x] for x in aliases if x in columns), None)
@@ -223,6 +246,8 @@ class Reader:
                     if bool(row[credit].strip()) == bool(row[debit].strip()):
                         raise ValueError("Expected exactly one credit or debit")
                     amount = money(row[credit]) if row[credit].strip() else -money(row[debit])
+                    if amount and (amount < 0) == bool(row[credit].strip()):
+                        raise ValueError("Credit and debit amounts must not be negative")
                     currency = r.get("currency", "GBP").upper()
                     yield self.record(locator, schema, row, date=iso(row[transaction_date]), amount=amount,
                                       currency=currency, amount_gbp=amount if currency == "GBP" else None,
@@ -237,8 +262,8 @@ class Reader:
                               "category": r["reportingcategory"].strip().lower(),
                               "available": iso(r["availableon"]).isoformat() if r.get("availableon") else None}
                     if schema == "stripe_payout":
-                        if not r["automaticpayoutid"].strip():
-                            raise ValueError("Missing payout identifier")
+                        if not re.fullmatch(r"po_[A-Za-z0-9]+", r["automaticpayoutid"].strip()):
+                            raise ValueError("Missing or malformed payout identifier")
                         values.update(payout=r["automaticpayoutid"], payout_date=iso(r["automaticpayouteffectiveat"]).isoformat())
                     if not reference.strip() or not currency.strip():
                         raise ValueError("Missing Stripe transaction identifier or currency")
@@ -254,7 +279,7 @@ class Reader:
                                       values={"category": r["category"], "event": r["eventtype"],
                                               "payment": r["paymentid"], "sku": r.get("sku"),
                                               "line_id": r.get("lineitemid") or r.get("itemizationid")})
-            except (ValueError, KeyError, InvalidOperation) as exc:
+            except READER_ERRORS as exc:
                 self.reject(str(exc), locator, record_date)
 
     def json_rows(self) -> Iterator[Record]:
@@ -268,14 +293,23 @@ class Reader:
                 direction = row["CreditDebitIndicator"]
                 if direction not in {"Credit", "Debit"} or row.get("Status") != "Booked":
                     raise ValueError("Direction missing or transaction not booked")
-                amount = money(row["Amount"]["Amount"]) * (1 if direction == "Credit" else -1)
-                currency = row["Amount"]["Currency"].upper()
+                amount = money(row["Amount"]["Amount"])
+                if amount < 0:
+                    raise ValueError("Amount must not be negative; direction is given by CreditDebitIndicator")
+                amount *= 1 if direction == "Credit" else -1
+                currency = row["Amount"]["Currency"]
+                code = row.get("ProprietaryBankTransactionCode", {})
+                if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency):
+                    raise ValueError("Currency must be a three-letter code")
+                if not isinstance(code, dict) or not isinstance(row["TransactionId"], str):
+                    raise ValueError("Transaction identifier or bank transaction code is malformed")
+                currency = currency.upper()
                 yield self.record(locator, "bank", row, reference=row["TransactionId"], date=iso(row["BookingDateTime"]),
                                   description=row.get("TransactionInformation", ""), amount=amount, currency=currency,
                                   amount_gbp=amount if currency == "GBP" else None,
                                   values={"account": row["AccountId"],
-                                          "type": row.get("ProprietaryBankTransactionCode", {}).get("Code")})
-            except (ValueError, KeyError, InvalidOperation, TypeError) as exc:
+                                          "type": code.get("Code")})
+            except READER_ERRORS as exc:
                 self.reject(str(exc), locator)
 
 
