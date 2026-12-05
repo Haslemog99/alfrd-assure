@@ -151,8 +151,7 @@ class Assurance:
             excluded = {DEMO_BANK} if slug == "larkhall" else set()
             records, quarantine = load_sources(
                 pack, client, f"clients/{slug}/", excluded,
-                register=lambda path, data, readable: self.register(
-                    slug, path, sha256(data).hexdigest(), None, readable))
+                register=lambda path, data: self.register(slug, path, sha256(data).hexdigest(), None))
             loaded = self.loaded(slug)
             for path in sorted(loaded):
                 if path == DEMO_BANK or path.startswith(f"this-week/{slug}/"):
@@ -166,9 +165,8 @@ class Assurance:
                 if self.duplicate_source(slug, path, digest) is not None:
                     continue
                 reader = Reader(client, path, data, origin)
-                parsed = list(reader.rows())
-                self.register(slug, path, digest, loaded[path]["upload_key"], bool(parsed))
-                records.extend(parsed)
+                records.extend(reader.rows())
+                self.register(slug, path, digest, loaded[path]["upload_key"])
                 quarantine.extend(reader.quarantine)
             self.evaluate(client, records, quarantine)
 
@@ -181,10 +179,9 @@ class Assurance:
             return path
         return self.source_hashes[slug].get((digest, Path(path).suffix.lower()))
 
-    def register(self, slug, path, digest, upload_key, readable):
+    def register(self, slug, path, digest, upload_key):
         self.sources[slug][path] = upload_key
-        if readable:
-            self.source_hashes[slug].setdefault((digest, Path(path).suffix.lower()), path)
+        self.source_hashes[slug].setdefault((digest, Path(path).suffix.lower()), path)
 
     def source(self, slug, path):
         snap = self.snapshots[slug]
@@ -260,13 +257,12 @@ class Assurance:
                 attached.append(existing)
                 continue
             reader = Reader(before.client, path, data, origin)
-            parsed = list(reader.rows())
-            records.extend(parsed)
+            records.extend(reader.rows())
             quarantine.extend(reader.quarantine)
             if key:
                 (self.uploads / key).write_bytes(data)
             self.append({"type": "evidence", "client": slug, "path": path, "upload_key": key, "origin": origin})
-            self.register(slug, path, digest, key, bool(parsed))
+            self.register(slug, path, digest, key)
             ingested.append(path)
             attached.append(path)
         if finding_id is not None:

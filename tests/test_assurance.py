@@ -74,6 +74,13 @@ def test_corrected_bank_upload_after_quarantine(tmp_path):
         path = wrong["quarantine"][0]["file"]
 
     with TestClient(create_app(tmp_path)) as browser:
+        duplicate_wrong = browser.post(lark + "/upload", files={"file": ("renamed.DAT", body)}).json()
+        assert duplicate_wrong["duplicates"][0]["existing"] == path
+        assert duplicate_wrong["quarantine"] == []
+        # UTF-8 CSV bytes are readable as text, but do not produce financial rows until parsed as CSV.
+        text_copy = browser.post(lark + "/upload", files={"file": ("bank.txt", body)}).json()
+        assert text_copy["new_records"] == 1
+        assert not any(f["id"] == "bank" for f in text_copy["changed"])
         corrected = browser.post(lark + "/upload", files={"file": ("bank.csv", body)}).json()
         assert corrected["new_records"] == 1
         assert corrected["duplicates"] == []
@@ -84,8 +91,10 @@ def test_corrected_bank_upload_after_quarantine(tmp_path):
         assert browser.get(lark + "/source", params={"file": path}).content == body
 
     rebooted = Assurance(tmp_path)
-    sources = [r.source.file for r in rebooted.snapshots["larkhall"].records]
+    snapshot = rebooted.snapshots["larkhall"]
+    sources = [r.source.file for r in snapshot.records]
     assert sources.count(source) == 1
+    assert [q.file for q in snapshot.quarantine if q.file.startswith("upload/")] == [path]
 
 
 def test_withdrawn_finding_attachment_is_retrievable_from_history(tmp_path):
