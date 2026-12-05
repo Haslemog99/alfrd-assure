@@ -104,7 +104,7 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
     refs = {ref for item in changed + unchanged + updated
             for key in ("previous_evidence", "new_evidence") for ref in item[key]}
     labels = {r.id: f"{r.description or r.kind} · {r.source.file} · {r.source.locator}"
-              for r in before.records + after.records if r.id in refs}
+              for r in after.records if r.id in refs}
     return {"new_records": len(new), "changed": changed, "unchanged": unchanged, "findings": updated,
             "record_labels": labels,
             "direct_dependencies": sorted(n for n in affected if n.startswith("figure:") or n in new_findings),

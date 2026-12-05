@@ -262,3 +262,11 @@ def test_superseded_attachment_still_shows_its_records(api):
     api.post(f"{LARKHALL}/fixture/bank").raise_for_status()
     trace = api.get(f"{LARKHALL}/trace/{target}").json()
     assert trace["attached_records"] and {r["source"]["file"] for r in trace["attached_records"]} == {DEMO_BANK}
+
+
+def test_impact_links_only_to_records_that_still_trace(api):
+    upload(api, "nov.csv", pack(DEMO_BANK))
+    impact = api.post(f"{LARKHALL}/fixture/bank").json()
+    assert impact["record_labels"]
+    for record_id in impact["record_labels"]:
+        assert api.get(f"{LARKHALL}/trace/{record_id}").status_code == 200
