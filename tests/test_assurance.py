@@ -85,6 +85,9 @@ def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
         carter = next(q for q in ranked if q["client"] == "carter")
         assert jordan["period"] is None
         assert "Self Assessment tracker date 2027-01-31" in jordan["reason"]
+        assert clients["jordan-lee"]["tracked_filing"]["period"] == "2025-26"
+        assert "Self Assessment return for 2025-26" in jordan["finding"]["action"]
+        assert "2026-27" not in jordan["finding"]["action"]
         assert jordan["rank"] < carter["rank"]
         initial = browser.get(lark).json()
         assert initial["filing_status"] == "NOT_READY"

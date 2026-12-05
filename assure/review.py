@@ -296,7 +296,7 @@ def review(client: Client, period: Period | None, records: list[Record], figures
         else:
             coverage = "This workspace ingests evidence but does not independently assess this filing."
             filing = (f"{period.regime} filing for {period.start} to {period.end}" if period else
-                      f"{tracked.regime} filing listed for {tracked.period}" if tracked else "filing obligation")
+                      f"{tracked.regime} return for {tracked.period}" if tracked else "filing obligation")
             action = f"Review the {filing} outside ALFRD ASSURE. Check the existing working papers before requesting anything from the client."
             if tracked and not period:
                 facts.update(tracker_period=tracked.period, tracker_deadline=tracked.deadline.isoformat())

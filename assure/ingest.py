@@ -53,9 +53,12 @@ def tracked_filings(archive: ZipFile, today: date) -> dict[tuple[str, str], Trac
         ):
             if not obligation or not due or status in {"Paid", "Submitted"}:
                 continue
+            self_assessment_return = re.match(r"Self Assessment (\d{4}-\d{2}) Return\b", obligation)
             regime = ("VAT" if obligation.startswith("VAT Return") else
                       "MTD IT" if obligation.startswith("MTD Income Tax Quarterly Update") else
-                      "Self Assessment" if obligation.startswith("Self Assessment") and "Return" in obligation else None)
+                      "Self Assessment" if self_assessment_return else None)
+            if self_assessment_return:
+                period = self_assessment_return.group(1)
             deadline = iso(due)
             if regime and deadline >= today:
                 key = name, regime
