@@ -300,13 +300,6 @@ function fileInput(label) {
   input.setAttribute("aria-label", label);
   return input;
 }
-function uploadOptions(input) {
-  if (!input.files.length) { input.focus(); throw new Error("Choose an evidence file first"); }
-  if (!input.files[0].size || input.files[0].size > 5 * 1024 * 1024) { input.focus(); throw new Error("Upload must be between 1 byte and 5 MiB"); }
-  const body = new FormData();
-  body.append("file", input.files[0]);
-  return {method:"POST", body};
-}
 function sourceLink(client, path, label = "Open original file") {
   const link = el("a", label, "link");
   link.href = endpoint(client) + "/source?file=" + encodeURIComponent(path);
@@ -378,9 +371,28 @@ async function inspect(client, id) {
       button("Reject proposal", action("reject"), "button quiet"));
     card.append(details("Record human disposition", noteLabel, note, help, validation, actions));
     const upload = fileInput("Finding evidence file");
+    const uploadError = el("p", "", "field-error");
+    uploadError.id = "finding-upload-error-" + ++fieldSequence;
+    uploadError.setAttribute("role", "alert");
+    upload.setAttribute("aria-describedby", uploadError.id);
+    const clearUploadError = () => { upload.removeAttribute("aria-invalid"); uploadError.textContent = ""; };
+    upload.addEventListener("change", clearUploadError);
+    const uploadField = el("div", "", "upload-field");
+    uploadField.append(upload, uploadError);
     const uploadActions = el("div", "", "actions");
-    uploadActions.append(upload, button("Add evidence", async () => {
-      const impact = await request(endpoint(client) + "/upload?finding=" + encodeURIComponent(f.id), uploadOptions(upload));
+    uploadActions.append(uploadField, button("Add evidence", async () => {
+      const file = upload.files[0];
+      if (!file || !file.size || file.size > 5 * 1024 * 1024) {
+        upload.setAttribute("aria-invalid", "true");
+        uploadError.textContent = file ? "Upload must be between 1 byte and 5 MiB" : "Choose an evidence file first";
+        upload.focus({preventScroll:true});
+        uploadActions.scrollIntoView({block:"center"});
+        return;
+      }
+      const body = new FormData();
+      body.append("file", file);
+      const impact = await request(endpoint(client) + "/upload?finding=" + encodeURIComponent(f.id), {method:"POST", body});
+      clearUploadError();
       await refresh(client);
       if (impact.findings.some((change) => change.id === id && change.current === null)) {
         impactView(impact, client);
