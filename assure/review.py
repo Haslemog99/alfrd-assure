@@ -5,7 +5,7 @@ from email.utils import parseaddr
 import re
 
 from .ingest import TrackedFiling, bank_account
-from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record
+from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record, digest
 from .prepare import PENNY, ZERO, ids, total
 
 
@@ -43,6 +43,22 @@ def signature(record):
             Decimal(record.values["fee"]), Decimal(record.values["net"]), record.values["available"])
 
 
+def till_duplicate_groups(records):
+    by_line, by_item = defaultdict(list), defaultdict(list)
+    for r in records:
+        line_id = (r.values.get("line_id") or "").strip()
+        if line_id:
+            by_line[digest(r.source.original_reference, line_id)].append(r)
+        by_item[digest(r.source.original_reference, r.date, r.values["payment"], r.values["event"],
+                       r.description, r.values["category"], r.amount.normalize())].append(r)
+    for key, rows in by_line.items():
+        if len(rows) > 1:
+            yield f"line-{key}", rows
+    for key, rows in by_item.items():
+        if len(rows) > 1 and any(not (r.values.get("line_id") or "").strip() for r in rows):
+            yield f"item-{key}", rows
+
+
 def stripe_review(client: Client, period: Period, records: list[Record], figures: dict[str, Figure]):
     activity, payouts = defaultdict(list), defaultdict(list)
     provider, unverified = defaultdict(list), defaultdict(list)
@@ -64,7 +80,8 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         unverified_candidates = [r for d in days for r in unverified[d]]
         other = [r for p in rows for r in activity[p.source.original_reference]]
         conflict = any(any(signature(a) != signature(r) for a in activity[r.source.original_reference]) for r in rows)
-        missing = [r for r in rows if not activity[r.source.original_reference] and period.includes(r.date)]
+        missing = [r for r in rows if not activity[r.source.original_reference] and r.date >= period.start]
+        after_payout = [r for r in rows if r.date > date.fromisoformat(r.values["payout_date"])]
         repeated = len({r.source.original_reference for r in rows}) != len(rows) or any(
             len(activity[r.source.original_reference]) > 1 for r in rows)
         wrong_math = any(r.amount - Decimal(r.values["fee"]) != Decimal(r.values["net"]) for r in rows + other)
@@ -77,7 +94,11 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
                             bank_credits=[str(r.amount) for r in candidates],
                             provider_export_conflict=conflict, line_arithmetic_conflict=wrong_math,
                             missing_activity_rows=len(missing), duplicate_ids=repeated, unverified_account_rows=len(unverified_candidates))
-        if wrong_math or conflict or (len(days) == 1 and len(candidates) == 1 and all(r.currency == "GBP" for r in rows)
+        if after_payout:
+            facts["activity_after_payout"] = len(after_payout)
+            outcome, explanation = O.CONTRADICTED, "The payout predates one or more of its underlying transactions."
+        elif wrong_math or conflict or (len(days) == 1 and due_days[day] == 1 and len(candidates) == 1
+                                       and all(r.currency == "GBP" for r in rows)
                                        and (candidates[0].amount != net or proposal != net)):
             outcome, explanation = O.CONTRADICTED, "Bank, Stripe line arithmetic, activity evidence or proposed net disagree."
         elif (missing or repeated or bad_cat or len(days) != 1 or len(candidates) != 1
@@ -85,6 +106,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
             outcome, explanation = O.ASK, "A unique GBP settlement, complete Stripe activity or verified bank account is not established."
         else:
             outcome, explanation = O.SUPPORTED, "Stripe gross less fees reconstructs the booked credit on the effective date and verified account."
+            facts["matched_bank_id"] = candidates[0].id
         missing_bank_only = (outcome == O.ASK and not candidates and not unverified_candidates and not missing
                              and not repeated and not bad_cat and len(days) == 1 and due_days[day] == 1
                              and profile_account and proposal is not None)
@@ -112,7 +134,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
     in_period = [r for group in activity.values() for r in group if period.includes(r.date)]
     paid = {r.source.original_reference for rows in payouts.values() for r in rows}
     late = [r for r in in_period if r.values["available"] and not period.includes(date.fromisoformat(r.values["available"]))]
-    openings = [r for rows in payouts.values() for r in rows if not period.includes(r.date)]
+    openings = [r for rows in payouts.values() for r in rows if r.date < period.start]
     uncovered = [r for r in in_period if r.source.original_reference not in paid and r not in late]
     yield finding("PERIOD_BOUNDARY", "stripe", O.ASK if uncovered or not in_period else O.SUPPORTED,
                   "Stripe activity vs settlement cut-off", openings + late + uncovered,
@@ -149,7 +171,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
                   question="Can you provide complete Stripe activity and allocation exports so we can corroborate your sales, adjustments and fees?")
 
 
-def vat_review(client, period, records, figures):
+def vat_review(client, period, records, figures, quarantine):
     rows = [r for r in records if r.kind == "till" and period.includes(r.date)]
     hot = {"flat white", "batch filter coffee", "double espresso", "hot chocolate"}
     contradictory, unknown, hot_rows, bean_rows = [], [], [], []
@@ -168,15 +190,19 @@ def vat_review(client, period, records, figures):
     candidate = figures.get("vat_output")
     amount_conflict = bool(hot_rows and not unknown and not contradictory and
                            (candidate is None or candidate.amount != expected_vat))
-    duplicates = len({r.source.original_reference for r in rows}) != len(rows)
+    duplicates = any(till_duplicate_groups(rows))
+    rejected = [q for q in quarantine if q.kind == "till" and
+                (q.record_date is None or period.includes(q.record_date))]
+    rejected_refs = tuple(sorted({f"{q.file}#{q.locator}" if q.locator else q.file for q in rejected}))
     outcome = O.CONTRADICTED if contradictory or amount_conflict else (
-        O.ASK if not rows or unknown or duplicates or not client.vat_registered or not client.vat_scheme else O.SUPPORTED)
+        O.ASK if not rows or unknown or duplicates or rejected or not client.vat_registered or not client.vat_scheme else O.SUPPORTED)
     return finding("VAT_CATEGORY", "market", outcome, "Recorded market VAT categories", rows,
                    money_facts(hot_drink_gross=total(r.amount for r in hot_rows), bean_gross=total(r.amount for r in bean_rows),
-                               expected_output_vat=expected_vat, unclassified=len(unknown), contradictory=len(contradictory)),
+                               expected_output_vat=expected_vat, unclassified=len(unknown), contradictory=len(contradictory),
+                               quarantined_rows=len(rejected)),
                    "Hot drinks are standard-rated and evidenced roasted beans zero-rated. Blank TillPoint tax values do not imply zero VAT.",
                    "Verify the affected item descriptions, VAT registration and market item export.",
-                   figures=("market_hot", "market_beans", "vat_output"), evidence=(client.profile,),
+                   figures=("market_hot", "market_beans", "vat_output"), evidence=(client.profile, *rejected_refs),
                    question="Can you provide the market product and VAT breakdown for the TillPoint export so we can finish classifying its sales?")
 
 
@@ -208,18 +234,18 @@ def document_review(records):
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
 
 
-def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure],
+def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine,
            tracked: TrackedFiling | None = None):
     findings = []
     if period and "stripe" in client.workflows and "PAYOUT_NET_MISMATCH" in client.policies:
         findings.extend(stripe_review(client, period, records, figures))
     if period and "market_vat" in client.workflows and "VAT_CATEGORY" in client.policies:
-        findings.append(vat_review(client, period, records, figures))
+        findings.append(vat_review(client, period, records, figures, quarantine))
     findings.extend(f for f in document_review(records) if f.policy in client.policies)
 
     by_key = defaultdict(list)
     for r in records:
-        if r.kind in {"stripe_activity", "stripe_payout", "till", "bank"}:
+        if r.kind in {"stripe_activity", "stripe_payout", "bank"}:
             key = r.source.original_reference or r.source.content_hash
             by_key[(r.kind, key)].append(r)
         if period and period.includes(r.date) and r.kind == "bank" and r.values.get("type") == "CPT" and (
@@ -236,6 +262,8 @@ def review(client: Client, period: Period | None, records: list[Record], figures
                                     "No independently verified GBP conversion is applied.", "Provide an applicable rate and valuation date.",
                                     question=f"Can you provide the rate and valuation date for {r.description or r.source.file} so its GBP amount can be checked?"))
     if "DUPLICATE_ITEM" in client.policies:
+        for key, rows in till_duplicate_groups(r for r in records if r.kind == "till"):
+            by_key[("till", key)] = rows
         repeated_bank = []
         for (role, key), rows in sorted(by_key.items()):
             if len(rows) > 1:
@@ -248,7 +276,7 @@ def review(client: Client, period: Period | None, records: list[Record], figures
                 reference = f" (reference {row.source.original_reference})" if row.source.original_reference else ""
                 findings.append(finding("DUPLICATE_ITEM", f"{role}-{key}", O.ASK, "Repeated transaction candidate", rows,
                                         {"role": role, "reference": key, "count": len(rows)},
-                                        "Multiple rows share a provider reference or identical bank fields.",
+                                        "Multiple rows share a provider record identifier or matching transaction fields.",
                                         "Confirm whether rows reflect repeated activity or overlapping exports.",
                                         question=f"Could you share the original provider record for {row.description or role} dated {row.date}, for {row.amount} {row.currency}{reference}, so we can tell whether the repeated rows represent one transaction or separate transactions?"))
         if repeated_bank:

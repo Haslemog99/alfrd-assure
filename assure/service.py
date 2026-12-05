@@ -49,7 +49,7 @@ class Snapshot:
 def assess(client, period, records, quarantine, tracked=None):
     sorted_records = sorted(records, key=lambda r: (r.source.file, r.source.locator, r.id))
     figures = prepare(client, period, sorted_records)
-    findings = review(client, period, sorted_records, figures, tracked)
+    findings = review(client, period, sorted_records, figures, quarantine, tracked)
     return Snapshot(client, period, sorted_records, quarantine, figures, findings, tracked)
 
 
@@ -177,10 +177,22 @@ class Assurance:
         snapshot = assess(client, period, records, quarantine, tracked)
         decisions = self.decisions(client.id)
         previous = {e["finding_id"]: e for e in decisions}
+        current = {f.id for f in snapshot.findings}
+        for finding_id in sorted(previous.keys() - current):
+            prior = previous[finding_id]
+            if prior.get("status") == "withdrawn":
+                continue
+            self.append({"type": "decision", "decision_id": uuid4().hex, "client": client.id,
+                         "period": prior["period"], "finding_id": finding_id, "policy": prior["policy"],
+                         "version": prior["version"], "outcome": None, "status": "withdrawn", "actor": "engine",
+                         "finding": prior["finding"], "previous": prior["decision_id"],
+                         "note": "The finding no longer applies to current source records."})
         for f in snapshot.findings:
             prior = previous.get(f.id)
             payload = f.model_dump(mode="json")
-            if prior and prior["actor"] == "engine" and prior["finding"] == payload and force_id != f.id:
+            if prior and prior["actor"] == "engine" and prior.get("status") != "withdrawn" and (
+                prior["finding"] == payload and force_id != f.id
+            ):
                 continue
             self.append({"type": "decision", "decision_id": uuid4().hex, "client": client.id,
                          "period": snapshot.period.id if snapshot.period else None, "finding_id": f.id,

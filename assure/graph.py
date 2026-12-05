@@ -44,13 +44,11 @@ def build_graph(client, period, records, figures, findings, decisions):
             if figure in figures:
                 graph.add_edge(finding.id, f"figure:{figure}", kind="AFFECTS")
         if finding.policy == "PAYOUT_NET_MISMATCH" and finding.outcome == "SUPPORTED":
-            for record in records:
-                if record.kind == "bank" and record.id in finding.evidence:
-                    payout = finding.facts["payout_id"]
-                    graph.add_edge(f"figure:{payout}", record.id, kind="MATCHED_TO", derivation=finding.id)
+            payout = finding.facts["payout_id"]
+            graph.add_edge(f"figure:{payout}", finding.facts["matched_bank_id"], kind="MATCHED_TO", derivation=finding.id)
     for event in decisions:
         key = event["decision_id"]
-        graph.add_node(key, kind="Decision", label=f"{event['actor']} · {event['outcome']}")
+        graph.add_node(key, kind="Decision", label=f"{event['actor']} · {event.get('status') or event['outcome']}")
         if event["finding_id"] in graph:
             graph.add_edge(key, event["finding_id"], kind="DEPENDS_ON")
         for evidence in event["finding"]["evidence"]:

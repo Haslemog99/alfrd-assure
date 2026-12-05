@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -29,6 +29,14 @@ def create_app(directory: Path | None = None):
 
     app = FastAPI(title="ALFRD ASSURE", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.middleware("http")
+    async def reject_cross_origin_writes(request: Request, call_next):
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
+                return JSONResponse({"detail": "Cross-origin writes are not allowed"}, status_code=403)
+        return await call_next(request)
 
     @app.get("/", include_in_schema=False)
     def home():

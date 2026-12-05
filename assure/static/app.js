@@ -236,9 +236,9 @@ function impactView(impact) {
 }
 async function history(client) {
   const data = await request(endpoint(client) + "/decisions");
-  const events = [...data].reverse().map((e) => details(e.actor + " · " + e.outcome + " · " + e.finding.label,
+  const events = [...data].reverse().map((e) => details(e.actor + " · " + (e.status || e.outcome) + " · " + e.finding.label,
     el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
-    ...(e.note ? [el("p", e.action + " · " + e.note)] : []), json(e.finding)));
+    ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding)));
   openDrawer("Decision history", el("p", data.length + " append-only decision events"), ...events);
 }
 
