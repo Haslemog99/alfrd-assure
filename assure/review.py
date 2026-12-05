@@ -88,7 +88,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         yield finding("PAYOUT_NET_MISMATCH", payout, outcome, f"Stripe payout · {day}",
                       rows + other + candidates + unverified_candidates, facts, explanation,
                       "Obtain the original Stripe and bank settlement records; investigate any difference.",
-                      figures=(payout,), amount=proposal, expected={"bank_credit": str(net)},
+                      figures=(payout, "bank"), amount=proposal, expected={"bank_credit": str(net)},
                       question=f"Can you provide the original Stripe and bank settlement records for payout {payout} due {day} so we can verify the credited amount?",
                       evidence=(client.profile,))
     for day, rows in sorted(provider.items()):

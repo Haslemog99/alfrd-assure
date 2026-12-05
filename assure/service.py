@@ -56,7 +56,8 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
     for key in sorted(set(before.figures) | set(after.figures)):
         a, b = before.figures.get(key), after.figures.get(key)
         item = {"id": key, "label": (b or a).label,
-                "previous": a.amount if a else None, "current": b.amount if b else None,
+                "previous": str(a.amount) if a and a.amount is not None else None,
+                "current": str(b.amount) if b and b.amount is not None else None,
                 "previous_evidence": a.evidence if a else (), "new_evidence": b.evidence if b else ()}
         if a != b:
             item["reason"] = (b or a).derivation
