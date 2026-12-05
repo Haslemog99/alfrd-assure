@@ -104,3 +104,21 @@ def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     rebooted = Assurance(tmp_path)
     assert rebooted.snapshots["larkhall"].figures["bank"].amount == Decimal("23907.27")
     assert any(e["actor"] == "human" for e in rebooted.decisions("larkhall"))
+
+    prior = rebooted.snapshots["larkhall"]
+    bank = Reader(prior.client, "orphan.csv",
+                  b"Date,Description,Debit Amount,Credit Amount,Sort Code,Account Number\n"
+                  b"2026-10-17,STRIPE PAYMENTS UK LTD,,12,12-34-56,12345678", "test")
+    snap = rebooted.evaluate(prior.client, prior.records + list(bank.rows()), prior.quarantine)
+    orphan = "PAYOUT_NET_MISMATCH:bank-2026-10-17"
+    ask = next(e for e in rebooted.decisions("larkhall") if e["finding_id"] == orphan)
+    payout = Reader(prior.client, "payout-for-orphan.csv",
+                     b"balance_transaction_id,created,gross,fee,net,currency,reporting_category,description,automatic_payout_id,automatic_payout_effective_at\n"
+                     b"txn_extra,2026-10-16,12,0,12,GBP,charge,Order LK-extra,po_extra,2026-10-17", "test")
+    after = rebooted.evaluate(prior.client, snap.records + list(payout.rows()), prior.quarantine)
+    rebooted.evaluate(prior.client, after.records, prior.quarantine)
+    prior_events = [e for e in rebooted.decisions("larkhall") if e["finding_id"] == orphan]
+    assert len(prior_events) == 2
+    assert prior_events[1]["status"] == "withdrawn"
+    assert prior_events[1]["previous"] == ask["decision_id"]
+    assert orphan not in {f.id for f in after.findings}
