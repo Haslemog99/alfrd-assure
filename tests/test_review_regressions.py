@@ -1,0 +1,44 @@
+from zipfile import ZipFile
+
+import pytest
+
+from assure.graph import build_graph
+from assure.ingest import PACK, Reader, client_configs
+from assure.service import active_period, assess
+
+
+@pytest.fixture
+def larkhall():
+    with ZipFile(PACK) as archive:
+        return client_configs(archive)["larkhall"]
+
+
+STRIPE = "balance_transaction_id,created,gross,fee,net,currency,reporting_category,description"
+BANK = "Date,Description,Debit Amount,Credit Amount,Sort Code,Account Number"
+
+
+def read(client, path, header, *lines):
+    reader = Reader(client, path, "\n".join((header, *lines)).encode(), "test")
+    return list(reader.rows()), reader.quarantine
+
+
+def stripe(client, key="a", created="2026-10-14", amount="100"):
+    row = f"txn_{key},{created},{amount},0,{amount},GBP,charge,Order {key}"
+    activity, _ = read(client, "activity.csv", STRIPE, row)
+    payout, _ = read(client, "payout.csv", STRIPE + ",automatic_payout_id,automatic_payout_effective_at",
+                     row + f",po_{key},2026-10-16")
+    return activity + payout
+
+
+def test_only_verified_credit_is_graph_match(larkhall):
+    bank, _ = read(larkhall, "bank.csv", BANK,
+                   "2026-10-16,STRIPE PAYMENTS UK LTD,,100,12-34-56,12345678",
+                   "2026-10-16,STRIPE PAYMENTS UK LTD,,100,12-34-56,00000000")
+    rows = stripe(larkhall) + bank
+    snap = assess(larkhall, active_period(larkhall), rows, [])
+    finding = next(f for f in snap.findings if f.id == "PAYOUT_NET_MISMATCH:po_a")
+    assert finding.outcome == "SUPPORTED"
+    assert bank[1].id in finding.evidence
+    graph = build_graph(larkhall, snap.period, rows, snap.figures, snap.findings, [])
+    assert [target for _, target, data in graph.out_edges("figure:po_a", data=True)
+            if data["kind"] == "MATCHED_TO"] == [bank[0].id]

@@ -85,6 +85,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
             outcome, explanation = O.ASK, "A unique GBP settlement, complete Stripe activity or verified bank account is not established."
         else:
             outcome, explanation = O.SUPPORTED, "Stripe gross less fees reconstructs the booked credit on the effective date and verified account."
+            facts["matched_bank_id"] = candidates[0].id
         yield finding("PAYOUT_NET_MISMATCH", payout, outcome, f"Stripe payout · {day}",
                       rows + other + candidates + unverified_candidates, facts, explanation,
                       "Obtain the original Stripe and bank settlement records; investigate any difference.",
