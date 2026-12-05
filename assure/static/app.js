@@ -121,6 +121,7 @@ function collection(label, items, render, searchText = (item) => JSON.stringify(
 }
 function openDrawer(title, ...nodes) {
   $("drawer-title").textContent = title;
+  $("drawer-notice").textContent = "";
   content.replaceChildren(...nodes);
   if (!drawer.open) { drawerOpener = activeControl || document.activeElement; drawer.showModal(); }
   $("drawer-title").focus({preventScroll:true});
@@ -186,6 +187,16 @@ async function select(client, scroll = false) {
   selected = client;
   const generation = ++clientSelection;
   const target = $("client-detail");
+  const open = target.dataset.client === client
+    ? new Set([...target.querySelectorAll("details[data-section][open]")].map((node) => node.dataset.section))
+    : new Set();
+  const section = (key, label, child) => {
+    const node = details(label, child);
+    node.dataset.section = key;
+    node.open = open.has(key);
+    return node;
+  };
+  target.dataset.client = client;
   target.hidden = false;
   target.setAttribute("aria-busy", "true");
   target.replaceChildren(el("p", "Loading " + (clientNames.get(client) || "client case") + "…", "empty"));
@@ -267,21 +278,47 @@ async function select(client, scroll = false) {
     }
     if (thisWeekLoaded) actions.before(el("p", "This Week evidence ingested. Review what changed before chasing the client.", "muted"));
   }
-  if (payouts.childElementCount) target.append(details("Scheduled Stripe settlements (" + payouts.childElementCount + ")", payouts));
+  if (payouts.childElementCount) target.append(section("payouts", "Scheduled Stripe settlements (" + payouts.childElementCount + ")", payouts));
   if (data.findings.length) {
-    const findingList = details("Assurance findings (" + data.findings.length + ")", findings);
+    const findingList = section("findings", "Assurance findings (" + data.findings.length + ")", findings);
     findingList.open = data.workflow !== "Partial filing";
     target.append(findingList);
   } else {
     target.append(el("p", "No assurance findings recorded. Check this client's coverage before filing.", "empty"));
   }
-  if (data.quarantine.length) target.append(details("Quarantine (" + data.quarantine_count + ")", json(data.quarantine)));
-  if (data.impact) target.append(button("View last impact analysis", () => impactView(data.impact), "button quiet"));
+  if (data.quarantine.length) target.append(section("quarantine", "Quarantine (" + data.quarantine_count + ")", json(data.quarantine)));
+  if (data.impact) target.append(button("View last impact analysis", () => impactView(data.impact, client), "button quiet"));
   if (scroll) target.scrollIntoView({behavior:"smooth"});
 }
 
 function sortOutcome(value) { return {CONTRADICTED:0, ASK:1, SUPPORTED:2}[value]; }
 async function refresh(client) { await Promise.all([dashboard(), selected === client ? select(client) : Promise.resolve()]); }
+
+function fileInput(label) {
+  const input = el("input");
+  input.type = "file";
+  input.setAttribute("aria-label", label);
+  return input;
+}
+function sourceLink(client, path, label = "Open original file") {
+  const link = el("a", label, "link");
+  link.href = endpoint(client) + "/source?file=" + encodeURIComponent(path);
+  link.target = "_blank";
+  link.rel = "noopener";
+  return link;
+}
+function configurationEvidence(client, ref) {
+  const path = ref.split("#")[0];
+  return path === "firm/deadlines-tracker.xlsx"
+    ? document.createTextNode(ref) : sourceLink(client, path, ref);
+}
+function sourceDetails(client, record) {
+  return details(record.source.file + " · " + record.source.locator,
+    el("small", [record.description, record.source.origin, record.source.limitation].filter(Boolean).join(" · ")),
+    sourceLink(client, record.source.file),
+    json({original_reference:record.source.original_reference, normalized:record.values, original:record.original}));
+}
+const dispositionLabel = (action) => action === "reject" ? "Rejected proposal" : "Recorded resolution attempt";
 
 async function inspect(client, id) {
   let data;
@@ -298,6 +335,19 @@ async function inspect(client, id) {
       el("p", data.policies[f.policy]?.[2] || ""), el("p", f.explanation), el("p", f.action, "muted"),
       details("Facts and expected values", json({observed:f.facts, expected:f.expected})));
     if (f.question) card.append(draftQuestion(f.question));
+    const latest = data.human_dispositions[f.id];
+    if (latest) {
+      const summary = el("div", "", "disposition");
+      const time = new Date(latest.timestamp).toLocaleString("en-GB", {timeZone:"UTC", timeZoneName:"short"});
+      summary.append(el("strong", "Latest human disposition · " + dispositionLabel(latest.action)),
+        el("small", latest.actor + " · " + time + " · independent of engine outcome"), el("p", latest.note));
+      card.append(summary);
+    }
+    for (const related of data.related_findings) {
+      const line = el("div", "", "actions");
+      line.append(badge(related.outcome), button("Open original finding: " + related.label, () => inspect(client, related.id), "link"));
+      card.append(line);
+    }
     const note = el("textarea");
     note.id = "rationale-" + ++fieldSequence;
     note.maxLength = 1000;
@@ -320,18 +370,58 @@ async function inspect(client, id) {
     actions.append(button("Record resolution attempt", action("record_resolution"), "button quiet"),
       button("Reject proposal", action("reject"), "button quiet"));
     card.append(details("Record human disposition", noteLabel, note, help, validation, actions));
+    const upload = fileInput("Finding evidence file");
+    const uploadError = el("p", "", "field-error");
+    uploadError.id = "finding-upload-error-" + ++fieldSequence;
+    uploadError.setAttribute("role", "alert");
+    upload.setAttribute("aria-describedby", uploadError.id);
+    const clearUploadError = () => { upload.removeAttribute("aria-invalid"); uploadError.textContent = ""; };
+    upload.addEventListener("change", clearUploadError);
+    const uploadField = el("div", "", "upload-field");
+    uploadField.append(upload, uploadError);
+    const uploadActions = el("div", "", "actions");
+    uploadActions.append(uploadField, button("Add evidence", async () => {
+      const file = upload.files[0];
+      if (!file || !file.size || file.size > 5 * 1024 * 1024) {
+        upload.setAttribute("aria-invalid", "true");
+        uploadError.textContent = file ? "Upload must be between 1 byte and 5 MiB" : "Choose an evidence file first";
+        upload.focus({preventScroll:true});
+        uploadActions.scrollIntoView({block:"center"});
+        return;
+      }
+      const body = new FormData();
+      body.append("file", file);
+      const impact = await request(endpoint(client) + "/upload?finding=" + encodeURIComponent(f.id), {method:"POST", body});
+      clearUploadError();
+      await refresh(client);
+      if (impact.findings.some((change) => change.id === id && change.current === null)) {
+        impactView(impact, client);
+        announce("Evidence attached and reassessed. This finding no longer applies.");
+        return;
+      }
+      await inspect(client, id);
+      announce((impact.duplicates.length ? duplicateMessage(impact.duplicates[0]) + " " : "") +
+        "Evidence attached to the finding and reassessed.");
+    }, "button quiet"));
+    const attached = collection("Attached evidence", data.attachments[f.id] || [], (path) =>
+      details(path, sourceLink(client, path), collection("Attached records",
+        data.attached_records.filter((r) => r.source.file === path), (r) => sourceDetails(client, r))));
+    card.append(details("Add evidence to finding", el("p", "Attached evidence is available for review; it does not override policy."),
+      uploadActions, attached));
     return card;
   });
-  const sources = collection("Original sources", data.records, (r) => details(r.source.file + " · " + r.source.locator,
-    el("small", r.source.origin + (r.source.limitation ? " · " + r.source.limitation : "")),
-    json({original_reference:r.source.original_reference, normalized:r.values, original:r.original})));
-  const config = collection("Configuration evidence", data.configuration_refs, (ref) => el("p", ref));
+  const inputIds = new Set(data.input_ids);
+  const inputs = collection("Direct calculation inputs", data.records.filter((r) => inputIds.has(r.id)), (r) => sourceDetails(client, r));
+  const sources = collection(data.figure ? "Related finding evidence" : "Original sources",
+    data.records.filter((r) => !inputIds.has(r.id)), (r) => sourceDetails(client, r));
+  const config = collection("Configuration evidence", data.configuration_refs, (ref) => configurationEvidence(client, ref));
   const graph = collection("Graph relationships", data.relationships, (r) => el("p", (r.from_label || r.from) + " → " + r.relationship + " → " + (r.to_label || r.to)));
   const intro = data.figure
     ? el("p", money(data.figure.amount) + " · " + data.figure.derivation)
     : el("p", "The original source data and deterministic policy facts behind this decision.");
-  const traceLabel = data.figure?.label || data.findings[0]?.label || "Evidence trace";
-  openDrawer((clientNames.get(client) || client) + " · " + traceLabel + (data.figure?.scope?.startsWith("Settlement") ? " · " + data.figure.scope : ""), intro, ...cards, sources, config, graph);
+  const traceLabel = data.figure?.label || data.findings[0]?.label || data.record?.description || "Source record";
+  openDrawer((clientNames.get(client) || client) + " · " + traceLabel + (data.figure?.scope?.startsWith("Settlement") ? " · " + data.figure.scope : ""),
+    intro, ...(data.figure ? [inputs] : []), ...cards, sources, config, graph);
 }
 
 async function addEvidence(client, suffix, options) {
@@ -339,15 +429,26 @@ async function addEvidence(client, suffix, options) {
   await refresh(client);
   impactView(impact, client);
 }
+const duplicateMessage = (item) => "Already ingested as " + item.existing + ". No duplicate records added.";
 function impactView(impact, client = selected) {
   const figureSearch = (f) => JSON.stringify(f) + " " + money(f.previous) + " " + money(f.current);
+  const evidenceList = (label, ids) => collection(label, ids, (id) => {
+    const node = el("p", "", "evidence-list");
+    node.append(impact.record_labels[id] ? traceButton(impact.record_labels[id], client, id, "link", label)
+      : configurationEvidence(client, id));
+    if (impact.record_labels[id]) node.append(el("small", id));
+    return node;
+  }, (id) => (impact.record_labels[id] || "") + " " + id);
+  const evidence = (entry) => [evidenceList("Current evidence", entry.new_evidence), evidenceList("Prior evidence", entry.previous_evidence)];
   const showFigure = (f) => details(f.label + " · " + money(f.previous) + " → " + money(f.current),
-    el("p", f.reason), json({prior:f.previous_evidence, current:f.new_evidence}));
+    el("p", f.reason), traceButton("Open figure trace", client, f.id, "link", "impact"), ...evidence(f));
   const showFinding = (f) => details(f.label + " · " + (f.previous || "New") + " → " + (f.current || "Withdrawn"),
-    el("p", f.reason), json({opened:f.opened, resolved:f.resolved, prior:f.previous_evidence, current:f.new_evidence}));
+    el("p", f.reason), ...(f.current ? [traceButton("Open finding trace", client, f.id, "link", "impact")] : []),
+    json({opened:f.opened, resolved:f.resolved}), ...evidence(f));
   const status = el("div", "", "actions");
   status.append(badge(impact.previous_status), el("span", "→"), badge(impact.current_status));
   openDrawer((clientNames.get(client) || client) + " · Evidence impact", status,
+    ...(impact.duplicates || []).map((item) => el("p", duplicateMessage(item))),
     el("p", impact.new_records + " new records · " + (impact.source_files.join(", ") || "No new readable source files")),
     ...(!impact.new_records ? [el("p", "No new financial records were added. Duplicate or unreadable evidence does not change figures on its own.", "empty")] : []),
     collection("Figures changed", impact.changed, showFigure, figureSearch),
@@ -358,10 +459,20 @@ function impactView(impact, client = selected) {
 }
 async function history(client) {
   const data = await request(endpoint(client) + "/decisions");
-  const events = collection("Decision events", [...data].reverse(), (e) => details(e.actor + " · " + (e.status || e.outcome) + " · " + e.finding.label,
-    el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
-    ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding)));
-  openDrawer((clientNames.get(client) || client) + " · Decision history", el("p", data.length + " append-only decision events"), events);
+  const labels = new Map(data.filter((e) => e.type === "decision").map((e) => [e.finding_id, e.finding.label]));
+  const eventLabel = (e) => e.type === "attachment" ? "Evidence attached · " + (labels.get(e.finding_id) || e.finding_id)
+    : (e.action ? dispositionLabel(e.action) : e.actor) + " · " + (e.status || e.outcome) + " · " + e.finding.label;
+  const events = collection("Decision events", [...data].reverse(), (e) => {
+    if (e.type === "attachment") {
+      return details(eventLabel(e),
+        el("small", e.timestamp + " · " + e.finding_id), el("p", e.path), sourceLink(client, e.path));
+    }
+    return details(eventLabel(e),
+      el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
+      ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding));
+  }, (e) => eventLabel(e) + " " + JSON.stringify(e));
+  openDrawer((clientNames.get(client) || client) + " · Decision history",
+    el("p", data.length + " append-only decision and attachment events"), events);
 }
 
 $("close-drawer").addEventListener("click", () => drawer.close());

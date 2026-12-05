@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -77,7 +77,24 @@ def create_app(directory: Path | None = None):
     def history(client: str, request: Request):
         service = engine(request, client)
         with service.lock:
-            return service.decisions(client)
+            return service.history(client)
+
+    @app.get("/api/clients/{client}/source")
+    def source(client: str, file: str, request: Request):
+        service = engine(request, client)
+        with service.lock:
+            try:
+                data = service.source(client, file)
+            except KeyError:
+                raise HTTPException(404, "Unknown source") from None
+        suffix = Path(file).suffix.lower()
+        headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+                   "Content-Security-Policy": "default-src 'none'; sandbox"}
+        if suffix in {".csv", ".eml", ".json", ".md", ".txt", ".xml"}:
+            return Response(data, media_type="text/plain", headers=headers)
+        name = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(file).name)
+        headers["Content-Disposition"] = f'attachment; filename="{name}"'
+        return Response(data, media_type="application/octet-stream", headers=headers)
 
     @app.post("/api/clients/{client}/fixture/{batch}")
     def add_fixture(client: str, batch: str, request: Request):
@@ -89,7 +106,7 @@ def create_app(directory: Path | None = None):
                 raise HTTPException(404, "Unknown evidence batch") from None
 
     @app.post("/api/clients/{client}/upload")
-    def upload(client: str, request: Request, file: UploadFile = File()):
+    def upload(client: str, request: Request, file: UploadFile = File(), finding: str | None = None):
         service = engine(request, client)
         data = file.file.read(5 * 1024 * 1024 + 1)
         name = Path(file.filename or "evidence").name
@@ -98,7 +115,11 @@ def create_app(directory: Path | None = None):
         name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:160]
         key = sha256(data).hexdigest()
         with service.lock:
-            return service.add(client, [(f"upload/{key[:12]}/{name}", data, "uploaded; source not authenticated", key)])
+            try:
+                return service.add(client, [(f"upload/{key[:12]}/{name}", data, "uploaded; source not authenticated", key)],
+                                   finding_id=finding)
+            except KeyError:
+                raise HTTPException(404, "Unknown finding") from None
 
     @app.post("/api/clients/{client}/findings/{node:path}/disposition")
     def disposition(client: str, node: str, body: Disposition, request: Request):

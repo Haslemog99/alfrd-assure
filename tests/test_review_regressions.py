@@ -4,6 +4,7 @@ import pytest
 
 from assure.graph import build_graph
 from assure.ingest import PACK, Reader, client_configs
+from assure.review import cash_dates
 from assure.service import active_period, assess
 
 
@@ -136,3 +137,27 @@ def test_market_quarantine_keeps_date_when_row_has_correct_length(larkhall, bad_
     assert [(q.locator, q.record_date.isoformat()) for q in quarantine] == [("row 3", bad_date)]
     snap = assess(larkhall, active_period(larkhall), rows, quarantine)
     assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == outcome
+
+
+@pytest.mark.parametrize(("date_text", "linked"), [
+    ("on 2026-11-14", False),
+    ("on 14 Nov", False),
+    ("on 14/11/2026", False),
+    ("on 15/11/2025", False),
+    ("on 2026-11-15", True),
+    ("on 15th November 2026", True),
+    ("on 14 Nov or 15/11/2026", True),
+    ("", True),
+])
+def test_cash_reply_explicit_date_limits_equal_amount_matches(larkhall, date_text, linked):
+    bank, _ = read(larkhall, "bank.csv", BANK + ",Transaction Type",
+                   "2026-11-15,Cash withdrawal,300,,12-34-56,12345678,CPT")
+    reply, _ = read(larkhall, "reply-2026-12-02.txt", f"The £300 cash {date_text} was float.")
+    snap = assess(larkhall, active_period(larkhall), bank + reply, [])
+    finding, = [f for f in snap.findings if f.policy == "UNREFERENCED_TRANSFER"]
+    assert (reply[0].id in finding.evidence) == linked
+    assert finding.outcome == "ASK"
+
+
+def test_cash_dates_ignores_invalid_and_non_ascii_date_tokens():
+    assert cash_dates("14 Aprİl, 31 Feb, 31/02/2026, 0000-04-14 or 15 April 2026") == {(2026, 4, 15)}

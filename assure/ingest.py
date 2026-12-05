@@ -279,7 +279,7 @@ class Reader:
                 self.reject(str(exc), locator)
 
 
-def load_sources(pack: Path, client: Client, prefix: str, exclude: set[str] | None = None):
+def load_sources(pack: Path, client: Client, prefix: str, exclude: set[str] | None = None, *, register=None):
     records, quarantine = [], []
     with ZipFile(pack) as archive:
         for path in sorted(archive.namelist()):
@@ -287,7 +287,10 @@ def load_sources(pack: Path, client: Client, prefix: str, exclude: set[str] | No
                 continue
             if "/tom-working-papers/" in path:
                 continue
-            reader = Reader(client, path, archive.read(path), PACK_EVIDENCE)
+            data = archive.read(path)
+            if register:
+                register(path, data)
+            reader = Reader(client, path, data, PACK_EVIDENCE)
             records.extend(reader.rows())
             quarantine.extend(reader.quarantine)
     return records, quarantine

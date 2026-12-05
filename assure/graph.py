@@ -1,7 +1,7 @@
 import networkx as nx
 
 from .ingest import bank_account
-from .review import POLICIES
+from .review import POLICIES, payment_change_links, supplier_finding_id
 
 
 def build_graph(client, period, records, figures, findings, decisions):
@@ -46,8 +46,11 @@ def build_graph(client, period, records, figures, findings, decisions):
         if finding.policy == "PAYOUT_NET_MISMATCH" and finding.outcome == "SUPPORTED":
             payout = finding.facts["payout_id"]
             graph.add_edge(f"figure:{payout}", finding.facts["matched_bank_id"], kind="MATCHED_TO", derivation=finding.id)
+    forwards = payment_change_links(records)
+    latest = {}
     for event in decisions:
         key = event["decision_id"]
+        latest[event["finding_id"]] = key
         graph.add_node(key, kind="Decision", label=f"{event['actor']} · {event.get('status') or event['outcome']}")
         if event["finding_id"] in graph:
             graph.add_edge(key, event["finding_id"], kind="DEPENDS_ON")
@@ -55,6 +58,17 @@ def build_graph(client, period, records, figures, findings, decisions):
             graph.add_edge(key, evidence, kind="SUPPORTED_BY")
         if event["previous"]:
             graph.add_edge(key, event["previous"], kind="SUPERSEDES")
+    for record in records:
+        parent = forwards.get(record.id)
+        if not parent:
+            continue
+        related = supplier_finding_id(parent)
+        child = supplier_finding_id(record)
+        graph.add_edge(record.id, parent.id, kind="FORWARDS")
+        if child in graph and related in graph:
+            graph.add_edge(child, related, kind="REFERS_TO_FINDING")
+            if related in latest:
+                graph.add_edge(child, latest[related], kind="REFERS_TO_DECISION")
     return graph
 
 
