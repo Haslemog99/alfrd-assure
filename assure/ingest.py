@@ -178,8 +178,6 @@ class Reader:
             locator = f"row {data.line_num}"
             record_date = None
             try:
-                if schema == "till" and row[columns["date"]] is not None:
-                    record_date = iso(row[columns["date"]])
                 if None in row or any(v is None for v in row.values()):
                     raise ValueError("Row length does not match header")
                 r = {key: row[name] for key, name in columns.items()}
@@ -211,6 +209,7 @@ class Reader:
                                       amount=amount, currency=currency, amount_gbp=amount if currency == "GBP" else None,
                                       values=values)
                 else:
+                    record_date = iso(r["date"])
                     amount = money(r["netsales"])
                     yield self.record(locator, schema, row, reference=r["transactionid"], date=record_date,
                                       amount=amount, currency="GBP", amount_gbp=amount, description=r["item"],
