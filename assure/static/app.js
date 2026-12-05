@@ -25,9 +25,18 @@ function button(label, handler, cls = "button") {
   node.addEventListener("click", () => run(handler, node));
   return node;
 }
+function traceButton(label, client, id, cls, location) {
+  const node = button(label, () => inspect(client, id), cls);
+  node.dataset.focusKey = location + "/" + client + "/" + id;
+  return node;
+}
+function replacementFor(control, scope = document) {
+  return [...scope.querySelectorAll("button")].find((candidate) => control?.dataset.focusKey
+    ? candidate.dataset.focusKey === control.dataset.focusKey
+    : candidate.textContent === control?.textContent);
+}
 async function run(handler, control) {
   clearNotice();
-  const label = control?.textContent;
   activeControl = control;
   if (control) { control.disabled = true; control.setAttribute("aria-busy", "true"); }
   try { await handler(); }
@@ -35,7 +44,7 @@ async function run(handler, control) {
   finally {
     if (control) { control.disabled = control.dataset.disabled === "true"; control.removeAttribute("aria-busy"); }
     if (control && !control.isConnected && !drawer.open) {
-      restoreFocus([...$("client-detail").querySelectorAll("button")].find((b) => b.textContent === label));
+      restoreFocus(replacementFor(control, $("client-detail")));
     }
   }
 }
@@ -162,7 +171,7 @@ async function dashboard() {
     const card = el("article", "", "card");
     const top = el("div");
     top.append(el("b", "#" + q.rank, "rank"), badge(q.finding.outcome));
-    card.append(top, button(q.finding.label, () => inspect(q.client, q.finding.id), "link"),
+    card.append(top, traceButton(q.finding.label, q.client, q.finding.id, "link", "queue"),
       button(q.name, () => select(q.client, true), "link"),
       el("small", (q.period?.id || "No accounting period established") + " · " + q.finding.policy),
       el("p", q.reason, "muted"), el("p", q.finding.explanation),
@@ -199,18 +208,18 @@ async function select(client, scroll = false) {
   heading.append(title, badge(data.filing_status));
   const panels = el("div", "", "figures");
   for (const f of data.figures.filter((f) => !f.scope.startsWith("Settlement"))) {
-    const card = button(f.label, () => inspect(client, f.id), "figure");
+    const card = traceButton(f.label, client, f.id, "figure", "figure");
     card.append(el("strong", money(f.amount)), el("small", f.scope));
     panels.append(card);
   }
   const payouts = el("div", "", "stack");
   for (const f of data.figures.filter((f) => f.scope.startsWith("Settlement"))) {
-    payouts.append(button(f.scope + " · " + money(f.amount), () => inspect(client, f.id), "link"));
+    payouts.append(traceButton(f.scope + " · " + money(f.amount), client, f.id, "link", "settlement"));
   }
   const findings = el("div", "", "stack");
   for (const f of data.findings.sort((a, b) => sortOutcome(a.outcome) - sortOutcome(b.outcome))) {
     const line = el("div", "", "actions");
-    line.append(badge(f.outcome), button(f.label, () => inspect(client, f.id), "link"));
+    line.append(badge(f.outcome), traceButton(f.label, client, f.id, "link", "finding"));
     findings.append(line);
   }
   const actions = el("div", "", "actions");
@@ -360,7 +369,7 @@ drawer.addEventListener("close", () => {
   $("drawer-notice").replaceChildren();
   if (drawerOpener?.isConnected) restoreFocus(drawerOpener);
   else {
-    const replacement = [...document.querySelectorAll("main button")].find((b) => b.textContent === drawerOpener?.textContent);
+    const replacement = replacementFor(drawerOpener, document.querySelector("main"));
     restoreFocus(replacement || $("client-detail"));
   }
 });
