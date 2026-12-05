@@ -39,6 +39,8 @@ def money(value: str) -> Decimal:
     amount = Decimal(value.replace("£", "").replace(",", "").strip())
     if not amount.is_finite():
         raise ValueError("Non-finite amount")
+    if amount and not -18 <= amount.adjusted() < 18:
+        raise ValueError("Amount outside supported accounting range")
     return amount
 
 
