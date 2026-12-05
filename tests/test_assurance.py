@@ -45,6 +45,25 @@ def test_filing_gate(outcomes, status):
     assert gate(findings) == status
 
 
+def test_out_of_range_tillpoint_amounts_are_quarantined_on_upload_and_restart(tmp_path):
+    raw = (b"Date,Category,Item,Net Sales,Transaction ID,Payment ID,Event Type\n"
+           b"2026-10-17,Hot Drinks,Flat White,1e999999999,t1,p1,Payment\n"
+           b"2026-10-17,Hot Drinks,Flat White,1e27,t2,p2,Payment\n")
+    with TestClient(create_app(tmp_path)) as browser:
+        upload = browser.post("/api/clients/larkhall/upload", files={"file": ("market.csv", raw)})
+        assert upload.status_code == 200
+        quarantine = upload.json()["quarantine"]
+        assert [(q["locator"], q["reason"]) for q in quarantine] == [
+            ("row 2", "Amount outside supported accounting range"),
+            ("row 3", "Amount outside supported accounting range"),
+        ]
+        assert upload.json()["new_records"] == 0
+
+    snapshot = Assurance(tmp_path).snapshots["larkhall"]
+    assert [q.locator for q in snapshot.quarantine if q.file == quarantine[0]["file"]] == ["row 2", "row 3"]
+    assert next(f for f in snapshot.findings if f.policy == "VAT_CATEGORY").outcome == Outcome.ASK
+
+
 def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     app = create_app(tmp_path)
     lark = "/api/clients/larkhall"

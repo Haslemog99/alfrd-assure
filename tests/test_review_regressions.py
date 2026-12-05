@@ -109,14 +109,30 @@ def test_market_distinct_line_ids_preserve_identical_items(larkhall):
     assert not any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)
 
 
+@pytest.mark.parametrize("header,good_row,bad_row", [
+    (TILL,
+     "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW",
+     "2026-08-22,Hot Drinks,Flat White,12,t2,p2,Payment"),
+    (TILL.replace("Date,Category", "Category,Date"),
+     "Hot Drinks,2026-10-17,Flat White,12,t1,p1,Payment,FW",
+     "Hot Drinks,2026-08-22,2026-10-17,Flat White,12,t2,p2,Payment,FW"),
+])
+def test_market_quarantine_discards_unreliable_dates_when_row_has_wrong_length(larkhall, header, good_row, bad_row):
+    rows, quarantine = read(larkhall, "mixed.csv", header, good_row, bad_row)
+    assert len(rows) == 1
+    assert [(q.locator, q.record_date, q.reason) for q in quarantine] == [
+        ("row 3", None, "Row length does not match header"),
+    ]
+    snap = assess(larkhall, active_period(larkhall), rows, quarantine)
+    assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == "ASK"
+
+
 @pytest.mark.parametrize("bad_date,outcome", [("2026-08-22", "SUPPORTED"), ("2026-10-17", "ASK")])
-def test_market_quarantine_uses_date_even_when_row_has_wrong_length(larkhall, bad_date, outcome):
+def test_market_quarantine_keeps_date_when_row_has_correct_length(larkhall, bad_date, outcome):
     rows, quarantine = read(larkhall, "mixed.csv", TILL,
                             "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW",
-                            f"{bad_date},Hot Drinks,Flat White,12,t2,p2,Payment")
+                            f"{bad_date},Hot Drinks,Flat White,invalid,t2,p2,Payment,FW")
     assert len(rows) == 1
-    assert [(q.locator, q.record_date.isoformat(), q.reason) for q in quarantine] == [
-        ("row 3", bad_date, "Row length does not match header"),
-    ]
+    assert [(q.locator, q.record_date.isoformat()) for q in quarantine] == [("row 3", bad_date)]
     snap = assess(larkhall, active_period(larkhall), rows, quarantine)
     assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == outcome
