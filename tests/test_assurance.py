@@ -88,6 +88,34 @@ def test_corrected_bank_upload_after_quarantine(tmp_path):
     assert sources.count(source) == 1
 
 
+def test_withdrawn_finding_attachment_is_retrievable_from_history(tmp_path):
+    lark = "/api/clients/larkhall"
+    orphan = "PAYOUT_NET_MISMATCH:bank-2026-10-17"
+    bank = (b"Date,Description,Debit Amount,Credit Amount,Sort Code,Account Number\n"
+            b"2026-10-17,STRIPE PAYMENTS UK LTD,,12,12-34-56,12345678")
+    payout = (b"balance_transaction_id,created,gross,fee,net,currency,reporting_category,description,"
+              b"automatic_payout_id,automatic_payout_effective_at\n"
+              b"txn_extra,2026-10-16,12,0,12,GBP,charge,Order LK-extra,po_extra,2026-10-17")
+    with TestClient(create_app(tmp_path)) as browser:
+        browser.post(lark + "/upload", files={"file": ("orphan.csv", bank)}).raise_for_status()
+        before = browser.get(lark + "/decisions").json()
+        ask = next(e for e in before if e["finding_id"] == orphan)
+        assert ask["outcome"] == "ASK"
+        response = browser.post(lark + "/upload", params={"finding": orphan},
+                                files={"file": ("payout-for-orphan.csv", payout)})
+        response.raise_for_status()
+        path, = response.json()["source_files"]
+        assert browser.get(lark + "/trace/" + orphan).status_code == 404
+
+    with TestClient(create_app(tmp_path)) as browser:
+        history = browser.get(lark + "/decisions").json()
+        assert history[:len(before)] == before
+        attached, withdrawn = [e for e in history[len(before):] if e["finding_id"] == orphan]
+        assert attached["type"] == "attachment" and attached["path"] == path
+        assert withdrawn["status"] == "withdrawn" and withdrawn["previous"] == ask["decision_id"]
+        assert browser.get(lark + "/source", params={"file": attached["path"]}).content == payout
+
+
 def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     app = create_app(tmp_path)
     lark = "/api/clients/larkhall"

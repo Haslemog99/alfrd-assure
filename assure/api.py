@@ -77,7 +77,7 @@ def create_app(directory: Path | None = None):
     def history(client: str, request: Request):
         service = engine(request, client)
         with service.lock:
-            return service.decisions(client)
+            return service.history(client)
 
     @app.get("/api/clients/{client}/source")
     def source(client: str, file: str, request: Request):

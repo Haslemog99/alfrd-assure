@@ -442,10 +442,20 @@ function impactView(impact, client = selected) {
 }
 async function history(client) {
   const data = await request(endpoint(client) + "/decisions");
-  const events = collection("Decision events", [...data].reverse(), (e) => details(e.actor + " · " + (e.status || e.outcome) + " · " + e.finding.label,
-    el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
-    ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding)));
-  openDrawer((clientNames.get(client) || client) + " · Decision history", el("p", data.length + " append-only decision events"), events);
+  const labels = new Map(data.filter((e) => e.type === "decision").map((e) => [e.finding_id, e.finding.label]));
+  const eventLabel = (e) => e.type === "attachment" ? "Evidence attached · " + (labels.get(e.finding_id) || e.finding_id)
+    : (e.action ? dispositionLabel(e.action) : e.actor) + " · " + (e.status || e.outcome) + " · " + e.finding.label;
+  const events = collection("Decision events", [...data].reverse(), (e) => {
+    if (e.type === "attachment") {
+      return details(eventLabel(e),
+        el("small", e.timestamp + " · " + e.finding_id), el("p", e.path), sourceLink(client, e.path));
+    }
+    return details(eventLabel(e),
+      el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
+      ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding));
+  }, (e) => eventLabel(e) + " " + JSON.stringify(e));
+  openDrawer((clientNames.get(client) || client) + " · Decision history",
+    el("p", data.length + " append-only decision and attachment events"), events);
 }
 
 $("close-drawer").addEventListener("click", () => drawer.close());

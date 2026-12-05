@@ -208,6 +208,10 @@ class Assurance:
     def decisions(self, slug):
         return [event for event in self.events if event["client"] == slug and event["type"] == "decision"]
 
+    def history(self, slug):
+        return [event for event in self.events
+                if event["client"] == slug and event["type"] in {"decision", "attachment"}]
+
     def evaluate(self, client, records, quarantine, *, force_id=None):
         period = active_period(client)
         tracked = self.tracked_filings.get((client.name, period.regime if period else "Self Assessment"))
