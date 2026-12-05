@@ -145,9 +145,11 @@ class Assurance:
         self.latest_impact = {}
         self.sources = {}
         self.source_hashes = {}
+        self.source_aliases = {}
         for slug, client in self.clients.items():
             self.sources[slug] = {}
             self.source_hashes[slug] = {}
+            self.source_aliases[slug] = {}
             excluded = {DEMO_BANK} if slug == "larkhall" else set()
             records, quarantine = load_sources(
                 pack, client, f"clients/{slug}/", excluded,
@@ -165,6 +167,8 @@ class Assurance:
                 parsed, rejected, existing = self.read_source(client, path, data, origin, digest)
                 self.register(slug, path, digest, loaded[path]["upload_key"])
                 if existing is not None:
+                    if existing != path:
+                        self.source_aliases[slug][path] = existing
                     continue
                 records.extend(parsed)
                 quarantine.extend(rejected)
@@ -177,7 +181,7 @@ class Assurance:
     def read_source(self, client, path, data, origin, digest):
         slug = client.id
         if path in self.sources[slug]:
-            return [], [], path
+            return [], [], self.source_aliases[slug].get(path, path)
         suffix = Path(path).suffix.lower()
         existing = self.source_hashes[slug].get((digest, suffix))
         fixture_prefix = f"this-week/{slug}/"

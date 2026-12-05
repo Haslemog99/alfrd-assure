@@ -149,6 +149,34 @@ def test_saved_quarantined_attachment_is_viewable_after_deduplicated_replay(tmp_
         assert [q["file"] for q in quarantined if q["file"].startswith("upload/")] == [original]
 
 
+def test_reattaching_saved_duplicate_uses_canonical_records(tmp_path):
+    slug = "larkhall"
+    lark = "/api/clients/" + slug
+    body = b"Accountant notes for the review."
+    with TestClient(create_app(tmp_path)) as browser:
+        upload = browser.post(lark + "/upload", files={"file": ("original.txt", body)})
+        upload.raise_for_status()
+        original, = upload.json()["source_files"]
+
+    saved = Assurance(tmp_path)
+    alias = original.rsplit("/", 1)[0] + "/old-name.txt"
+    saved.append({**saved.loaded(slug)[original], "path": alias})
+    finding_id = saved.snapshots[slug].findings[0].id
+
+    with TestClient(create_app(tmp_path)) as browser:
+        upload = browser.post(lark + "/upload", params={"finding": finding_id},
+                              files={"file": ("old-name.txt", body)})
+        upload.raise_for_status()
+        assert upload.json()["duplicates"] == [{"file": alias, "existing": original}]
+        assert upload.json()["new_records"] == 0
+        trace = browser.get(lark + "/trace/" + finding_id).json()
+        assert trace["attachments"][finding_id] == [original]
+        record, = trace["attached_records"]
+        assert record["source"]["file"] == original
+        assert record["original"]["text"] == body.decode()
+        assert browser.get(lark + "/source", params={"file": alias}).content == body
+
+
 def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     app = create_app(tmp_path)
     lark = "/api/clients/larkhall"
