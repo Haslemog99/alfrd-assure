@@ -78,3 +78,12 @@ def test_market_distinguishes_item_lines_within_one_sale(larkhall):
     snap = assess(larkhall, active_period(larkhall), rows, quarantine)
     assert next(f for f in snap.findings if f.id == "VAT_CATEGORY:market").outcome == "ASK"
     assert any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)
+
+
+def test_ambiguous_same_day_candidate_is_not_a_contradiction(larkhall):
+    bank, _ = read(larkhall, "bank.csv", BANK, "2026-10-16,STRIPE PAYMENTS UK LTD,,100,12-34-56,12345678")
+    rows = stripe(larkhall) + stripe(larkhall, key="b", amount="120") + bank
+    snap = assess(larkhall, active_period(larkhall), rows, [])
+    assert {f.id: f.outcome for f in snap.findings if f.policy == "PAYOUT_NET_MISMATCH"} == {
+        "PAYOUT_NET_MISMATCH:po_a": "ASK", "PAYOUT_NET_MISMATCH:po_b": "ASK",
+    }

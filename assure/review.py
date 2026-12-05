@@ -90,7 +90,8 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         if after_payout:
             facts["activity_after_payout"] = len(after_payout)
             outcome, explanation = O.CONTRADICTED, "The payout predates one or more of its underlying transactions."
-        elif wrong_math or conflict or (len(days) == 1 and len(candidates) == 1 and all(r.currency == "GBP" for r in rows)
+        elif wrong_math or conflict or (len(days) == 1 and due_days[day] == 1 and len(candidates) == 1
+                                       and all(r.currency == "GBP" for r in rows)
                                        and (candidates[0].amount != net or proposal != net)):
             outcome, explanation = O.CONTRADICTED, "Bank, Stripe line arithmetic, activity evidence or proposed net disagree."
         elif (missing or repeated or bad_cat or len(days) != 1 or len(candidates) != 1
