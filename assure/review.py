@@ -279,14 +279,15 @@ def document_review(records):
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
 
 
-UK_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+UK_MONTHS = {name: month for month, name in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 CASH_DATE = re.compile(
-    r"\b(?:(?P<iso>[0-9]{4}-[0-9]{2}-[0-9]{2})"
+    r"(?<!(?u:\w))(?:(?P<iso>[0-9]{4}-[0-9]{2}-[0-9]{2})"
     r"|(?P<day>[0-9]{1,2})(?:"
     r"(?P<sep>[/.-])(?P<numeric>[0-9]{1,2})(?P=sep)(?P<year>[0-9]{4})"
     r"|(?:st|nd|rd|th)?\s+(?P<month>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|"
     r"Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-    r"(?:\.?\s+(?P<named_year>[0-9]{4}))?))\b", re.I)
+    r"(?:\.?\s+(?P<named_year>[0-9]{4}))?))(?!(?u:\w))", re.I | re.ASCII)
 
 
 def cash_dates(text):
@@ -295,12 +296,15 @@ def cash_dates(text):
         if match["iso"]:
             year, month, day = map(int, match["iso"].split("-"))
         else:
-            year = int(match["year"] or match["named_year"] or 0)
+            year_text = match["year"] or match["named_year"]
+            year = int(year_text) if year_text is not None else None
             month = (int(match["numeric"]) if match["numeric"]
-                     else UK_MONTHS.index(match["month"][:3].lower()) + 1)
+                     else UK_MONTHS.get(match["month"][:3].lower()))
             day = int(match["day"])
+        if month is None:
+            continue
         try:
-            date(year or 2000, month, day)
+            date(2000 if year is None else year, month, day)
         except ValueError:
             continue
         dates.add((year, month, day))
@@ -337,7 +341,7 @@ def cash_reply_links(withdrawals, records):
         matches = [r for r in withdrawals if r.currency == "GBP" and r.amount < 0 and
                    0 <= (day - r.date).days <= 31 and abs(r.amount) in amounts and
                    (not dates or (r.date.year, r.date.month, r.date.day) in dates or
-                    (0, r.date.month, r.date.day) in dates)]
+                    (None, r.date.month, r.date.day) in dates)]
         if len(matches) == 1:
             linked[matches[0].id].append(reply)
     return linked

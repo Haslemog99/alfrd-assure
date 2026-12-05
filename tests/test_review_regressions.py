@@ -4,6 +4,7 @@ import pytest
 
 from assure.graph import build_graph
 from assure.ingest import PACK, Reader, client_configs
+from assure.review import cash_dates
 from assure.service import active_period, assess
 
 
@@ -156,3 +157,7 @@ def test_cash_reply_explicit_date_limits_equal_amount_matches(larkhall, date_tex
     finding, = [f for f in snap.findings if f.policy == "UNREFERENCED_TRANSFER"]
     assert (reply[0].id in finding.evidence) == linked
     assert finding.outcome == "ASK"
+
+
+def test_cash_dates_ignores_invalid_and_non_ascii_date_tokens():
+    assert cash_dates("14 Aprİl, 31 Feb, 31/02/2026, 0000-04-14 or 15 April 2026") == {(2026, 4, 15)}
