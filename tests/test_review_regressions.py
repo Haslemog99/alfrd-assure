@@ -42,3 +42,12 @@ def test_only_verified_credit_is_graph_match(larkhall):
     graph = build_graph(larkhall, snap.period, rows, snap.figures, snap.findings, [])
     assert [target for _, target, data in graph.out_edges("figure:po_a", data=True)
             if data["kind"] == "MATCHED_TO"] == [bank[0].id]
+
+
+def test_payout_cannot_predate_its_transaction(larkhall):
+    bank, _ = read(larkhall, "bank.csv", BANK, "2026-10-16,STRIPE PAYMENTS UK LTD,,100,12-34-56,12345678")
+    _, payout = stripe(larkhall, created="2026-12-01")
+    snap = assess(larkhall, active_period(larkhall), bank + [payout], [])
+    findings = {f.id: f for f in snap.findings}
+    assert findings["PAYOUT_NET_MISMATCH:po_a"].outcome == "CONTRADICTED"
+    assert findings["PERIOD_BOUNDARY:stripe"].facts["carry_in_lines"] == 0

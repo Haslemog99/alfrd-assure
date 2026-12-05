@@ -64,7 +64,8 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         unverified_candidates = [r for d in days for r in unverified[d]]
         other = [r for p in rows for r in activity[p.source.original_reference]]
         conflict = any(any(signature(a) != signature(r) for a in activity[r.source.original_reference]) for r in rows)
-        missing = [r for r in rows if not activity[r.source.original_reference] and period.includes(r.date)]
+        missing = [r for r in rows if not activity[r.source.original_reference] and r.date >= period.start]
+        after_payout = [r for r in rows if r.date > date.fromisoformat(r.values["payout_date"])]
         repeated = len({r.source.original_reference for r in rows}) != len(rows) or any(
             len(activity[r.source.original_reference]) > 1 for r in rows)
         wrong_math = any(r.amount - Decimal(r.values["fee"]) != Decimal(r.values["net"]) for r in rows + other)
@@ -77,7 +78,10 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
                             bank_credits=[str(r.amount) for r in candidates],
                             provider_export_conflict=conflict, line_arithmetic_conflict=wrong_math,
                             missing_activity_rows=len(missing), duplicate_ids=repeated, unverified_account_rows=len(unverified_candidates))
-        if wrong_math or conflict or (len(days) == 1 and len(candidates) == 1 and all(r.currency == "GBP" for r in rows)
+        if after_payout:
+            facts["activity_after_payout"] = len(after_payout)
+            outcome, explanation = O.CONTRADICTED, "The payout predates one or more of its underlying transactions."
+        elif wrong_math or conflict or (len(days) == 1 and len(candidates) == 1 and all(r.currency == "GBP" for r in rows)
                                        and (candidates[0].amount != net or proposal != net)):
             outcome, explanation = O.CONTRADICTED, "Bank, Stripe line arithmetic, activity evidence or proposed net disagree."
         elif (missing or repeated or bad_cat or len(days) != 1 or len(candidates) != 1
@@ -101,7 +105,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
     in_period = [r for group in activity.values() for r in group if period.includes(r.date)]
     paid = {r.source.original_reference for rows in payouts.values() for r in rows}
     late = [r for r in in_period if r.values["available"] and not period.includes(date.fromisoformat(r.values["available"]))]
-    openings = [r for rows in payouts.values() for r in rows if not period.includes(r.date)]
+    openings = [r for rows in payouts.values() for r in rows if r.date < period.start]
     uncovered = [r for r in in_period if r.source.original_reference not in paid and r not in late]
     yield finding("PERIOD_BOUNDARY", "stripe", O.ASK if uncovered or not in_period else O.SUPPORTED,
                   "Stripe activity vs settlement cut-off", openings + late + uncovered,
