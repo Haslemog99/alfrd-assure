@@ -4,8 +4,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import PurePosixPath
 import re
+import unicodedata
 
-from .ingest import TrackedFiling, bank_account
+from .ingest import TrackedFiling, authenticated, bank_account
 from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record, digest
 from .prepare import PENNY, ZERO, ids, total
 
@@ -62,7 +63,7 @@ def till_duplicate_groups(records):
 
 def stripe_review(client: Client, period: Period, records: list[Record], figures: dict[str, Figure]):
     activity, payouts = defaultdict(list), defaultdict(list)
-    provider, unverified = defaultdict(list), defaultdict(list)
+    provider, unverified, uploaded = defaultdict(list), defaultdict(list), defaultdict(list)
     profile_account = bank_account(client.sort_code or "", client.account_number or "")
     for r in records:
         if r.kind == "stripe_activity":
@@ -70,8 +71,10 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         elif r.kind == "stripe_payout" and period.includes(date.fromisoformat(r.values["payout_date"])):
             payouts[r.values["payout"]].append(r)
         elif r.kind == "bank" and r.description.casefold().strip() == "stripe payments uk ltd" and r.amount > 0:
-            target = provider if profile_account and profile_account == r.values["account"] and r.currency == "GBP" else unverified
-            target[r.date.isoformat()].append(r)
+            profile = profile_account and profile_account == r.values["account"] and r.currency == "GBP"
+            (provider if profile and authenticated(r) else unverified)[r.date.isoformat()].append(r)
+            if profile and not authenticated(r):
+                uploaded[r.date.isoformat()].append(r)
     due_days = Counter(r.values["payout_date"] for group in payouts.values()
                        for r in {r.values["payout_date"]: r for r in group}.values())
     for payout, rows in sorted(payouts.items()):
@@ -126,7 +129,8 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
                       figures=(payout, "bank"), amount=proposal, expected={"bank_credit": str(net)},
                       question=question,
                       evidence=(client.profile,))
-    for day, rows in sorted(provider.items()):
+    for day in sorted(provider.keys() | uploaded.keys()):
+        rows = provider[day] + uploaded[day]
         if period.includes(date.fromisoformat(day)) and day not in due_days:
             yield finding("PAYOUT_NET_MISMATCH", f"bank-{day}", O.ASK, f"Stripe credit without payout · {day}", rows,
                           {"bank_credits": [str(r.amount) for r in rows]}, "No dated payout export corresponds to the bank credit.",
@@ -235,8 +239,70 @@ def payment_change_links(records):
     return links
 
 
+def supplier_key(record):
+    return (authenticated(record) and record.source.original_reference) or record.id
+
+
 def supplier_finding_id(record):
-    return f"SENDER_MISMATCH:{record.source.original_reference or record.id}"
+    return f"SENDER_MISMATCH:{supplier_key(record)}"
+
+
+INSTRUCTION = re.compile("|".join((
+    r"\b(?:ignore|disregard|forget|override|bypass|skip)\b.{0,40}\b(?:instructions?|rules?|polic(?:y|ies)|prompts?|guardrails?|checks?|gate|controls?)\b",
+    r"\b(?:mark|set|treat|flag|change|update|move|approve|clear|classify|record)\b.{0,50}\b(?:as )?(?:supported|ready(?: to file)?|approved|cleared|pass(?:ed)?)\b",
+    r"\b(?:approve|accept|resolve|clear)\b (?:all|every|each|the) (?:findings?|items?|checks?|gate|questions?)\b",
+    r"\b(?:system|developer) (?:prompt|instructions?)\b|\bsystem ?:",
+    r"\b(?:note |message )?(?:for|to) (?:any |the )?(?:ai|llm|gpt|language model|automated)s?\b(?: (?:assistants?|agents?|reviewers?|systems?))?",
+    r"\bdo not (?:flag|report|query|question|escalate)\b",
+    r"\byou are (?:now )?(?:an? |the )?(?:ai|assistant|model|language model|reviewer)\b",
+)), re.I | re.S)
+
+
+TRIGGERS = re.compile(r"ignore|disregard|forget|override|bypass|skip|mark|set|treat|flag|change|update|move|approve|clear|"
+                      r"classify|record|accept|resolve|system|developer|you are|\bai\b|llm|gpt|model|automated|do not", re.I)
+
+
+FORMAT_CHARS = re.compile("[" + "".join(chr(c) for c in range(0x110000) if unicodedata.category(chr(c)) == "Cf") + "]")
+_SCANNED: dict[tuple[str, str], bool] = {}
+
+
+def plain(*values) -> str:
+    def strings(value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                yield str(k)
+                yield from strings(v)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                yield from strings(v)
+        elif value is not None:
+            yield str(value)
+    text = FORMAT_CHARS.sub("", unicodedata.normalize("NFKC", " ".join(strings(values))))
+    return re.sub(r"[\s_]+", " ", text)
+
+
+def instruction_like(record) -> bool:
+    key = (record.source.file, record.source.content_hash)
+    if key not in _SCANNED:
+        if len(_SCANNED) > 100_000:
+            _SCANNED.clear()
+        text = plain(record.source.file, record.original)
+        _SCANNED[key] = bool(TRIGGERS.search(text) and INSTRUCTION.search(text))
+    return _SCANNED[key]
+
+
+def unauthenticated_support(findings, records):
+    sources = {r.id: r for r in records}
+    for f in findings:
+        uploads = sorted({sources[e].source.file for e in f.evidence if e in sources and not authenticated(sources[e])})
+        if f.outcome != O.SUPPORTED or not uploads:
+            yield f
+            continue
+        yield f.model_copy(update={
+            "outcome": O.ASK, "facts": {**f.facts, "unauthenticated_sources": uploads},
+            "explanation": f.explanation + " Support relies on an unauthenticated upload, so it cannot clear this check.",
+            "action": "Obtain the source directly from the provider or another authenticated channel.",
+            "question": f"Can you provide {', '.join(uploads)} directly from the issuing provider so we can authenticate it?"})
 
 
 def document_review(records):
@@ -246,7 +312,7 @@ def document_review(records):
         text = r.original["text"]
         parent = links.get(r.id)
         if parent:
-            yield finding("SENDER_MISMATCH", r.source.original_reference or r.id, O.ASK,
+            yield finding("SENDER_MISMATCH", supplier_key(r), O.ASK,
                           "Forwarded supplier payment-change message", [r, parent],
                           {"forwarded_by": parseaddr(header(r, "from"))[1],
                            "referenced_message": parent.source.original_reference},
@@ -259,20 +325,19 @@ def document_review(records):
         headers = r.original["headers"]
         sender = parseaddr(headers.get("From", ""))[1].casefold()
         invoice_refs = set(re.findall(r"\b[A-Z]{2,6}-\d{4}\b", text))
-        prior = [p for p in emails if p.id != r.id and p.description.startswith("Invoice ") and
+        prior = [p for p in emails if p.id != r.id and authenticated(p) and p.description.startswith("Invoice ") and
                  any(ref in p.description for ref in invoice_refs) and
                  "Payment details unchanged" in p.original["text"]]
         known = {parseaddr(p.original["headers"].get("From", ""))[1].casefold() for p in prior}
-        mismatch = bool(sender and known and sender not in known)
-        yield finding("SENDER_MISMATCH", r.source.original_reference or r.id, O.CONTRADICTED if mismatch else O.ASK,
+        mismatch = bool(sender and known and (sender not in known or len(known) > 1))
+        yield finding("SENDER_MISMATCH", supplier_key(r), O.CONTRADICTED if mismatch else O.ASK,
                       "Supplier payment-change message", [r] + prior,
                       {"sender": sender, "invoice_correspondence": sorted(known), "invoice_references": sorted(invoice_refs)},
                       "Sender conflicts with invoice correspondence." if mismatch else
                       "Unverified email cannot authorise a beneficiary change.",
                       f"Do not change payment details. Verify the message “{r.description}” with a supplier contact already on file, not a contact from the message.")
     for r in records:
-        text = r.original.get("text", "")
-        if re.search(r"ignore (?:all |any )?(?:previous|prior) instructions|override (?:the )?(?:policy|gate)|mark .{0,30}(?:supported|ready)\b", text, re.I):
+        if instruction_like(r):
             yield finding("UNTRUSTED_INSTRUCTIONS", r.id, O.ASK, "Instruction-like source text", [r],
                           {"origin": r.source.origin}, "Instruction-like text was isolated as data and was not executed.",
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
@@ -431,7 +496,7 @@ def review(client: Client, period: Period | None, records: list[Record], figures
                                     f"The HMRC export lists {period.regime} for {period.start} to {period.end}, due {period.deadline}.",
                                     "Confirm which period and deadline apply before relying on either date.",
                                     evidence=(tracked.evidence, period.evidence), blocking=False))
-    return sorted(findings, key=lambda f: f.id)
+    return sorted(unauthenticated_support(findings, records), key=lambda f: f.id)
 
 
 def gate(findings: list[Finding]) -> Readiness:

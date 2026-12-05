@@ -10,7 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
 
+from .ingest import UPLOAD_ORIGIN
 from .service import Assurance, queue
+
+MAX_UPLOAD_REQUEST = 5 * 1024 * 1024 + 64 * 1024
 
 
 STATIC = Path(__file__).with_name("static")
@@ -33,6 +36,8 @@ def create_app(directory: Path | None = None):
     @app.middleware("http")
     async def reject_cross_origin_writes(request: Request, call_next):
         if request.method == "POST":
+            if request.url.path.endswith("/upload") and int(request.headers.get("content-length") or 0) > MAX_UPLOAD_REQUEST:
+                return JSONResponse({"detail": "Upload must be between 1 byte and 5 MiB"}, status_code=413)
             origin = request.headers.get("origin")
             if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
                 return JSONResponse({"detail": "Cross-origin writes are not allowed"}, status_code=403)
@@ -116,7 +121,7 @@ def create_app(directory: Path | None = None):
         key = sha256(data).hexdigest()
         with service.lock:
             try:
-                return service.add(client, [(f"upload/{key[:12]}/{name}", data, "uploaded; source not authenticated", key)],
+                return service.add(client, [(f"upload/{key[:12]}/{name}", data, UPLOAD_ORIGIN, key)],
                                    finding_id=finding)
             except KeyError:
                 raise HTTPException(404, "Unknown finding") from None

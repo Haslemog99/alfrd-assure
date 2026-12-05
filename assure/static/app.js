@@ -434,11 +434,12 @@ function impactView(impact, client = selected) {
   const figureSearch = (f) => JSON.stringify(f) + " " + money(f.previous) + " " + money(f.current);
   const evidenceList = (label, ids) => collection(label, ids, (id) => {
     const node = el("p", "", "evidence-list");
+    const removed = impact.removed_record_labels?.[id];
     node.append(impact.record_labels[id] ? traceButton(impact.record_labels[id], client, id, "link", label)
-      : configurationEvidence(client, id));
-    if (impact.record_labels[id]) node.append(el("small", id));
+      : removed ? el("span", removed + " (superseded)") : configurationEvidence(client, id));
+    if (impact.record_labels[id] || removed) node.append(el("small", id));
     return node;
-  }, (id) => (impact.record_labels[id] || "") + " " + id);
+  }, (id) => (impact.record_labels[id] || impact.removed_record_labels?.[id] || "") + " " + id);
   const evidence = (entry) => [evidenceList("Current evidence", entry.new_evidence), evidenceList("Prior evidence", entry.previous_evidence)];
   const showFigure = (f) => details(f.label + " · " + money(f.previous) + " → " + money(f.current),
     el("p", f.reason), traceButton("Open figure trace", client, f.id, "link", "impact"), ...evidence(f));
