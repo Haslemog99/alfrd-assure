@@ -331,6 +331,7 @@ async function addEvidence(client, suffix, options) {
   impactView(impact, client);
 }
 function impactView(impact, client = selected) {
+  const figureSearch = (f) => JSON.stringify(f) + " " + money(f.previous) + " " + money(f.current);
   const showFigure = (f) => details(f.label + " · " + money(f.previous) + " → " + money(f.current),
     el("p", f.reason), json({prior:f.previous_evidence, current:f.new_evidence}));
   const showFinding = (f) => details(f.label + " · " + (f.previous || "New") + " → " + (f.current || "Withdrawn"),
@@ -340,8 +341,8 @@ function impactView(impact, client = selected) {
   openDrawer((clientNames.get(client) || client) + " · Evidence impact", status,
     el("p", impact.new_records + " new records · " + (impact.source_files.join(", ") || "No new readable source files")),
     ...(!impact.new_records ? [el("p", "No new financial records were added. Duplicate or unreadable evidence does not change figures on its own.", "empty")] : []),
-    collection("Figures changed", impact.changed, showFigure),
-    collection("Figures unchanged", impact.unchanged, showFigure),
+    collection("Figures changed", impact.changed, showFigure, figureSearch),
+    collection("Figures unchanged", impact.unchanged, showFigure, figureSearch),
     collection("Decision changes", impact.findings, showFinding),
     details("Affected graph dependencies", json(impact.direct_dependencies)),
     details("New quarantine entries", json(impact.quarantine)));
