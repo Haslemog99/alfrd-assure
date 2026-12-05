@@ -64,6 +64,30 @@ def test_out_of_range_tillpoint_amounts_are_quarantined_on_upload_and_restart(tm
     assert next(f for f in snapshot.findings if f.policy == "VAT_CATEGORY").outcome == Outcome.ASK
 
 
+def test_corrected_bank_upload_after_quarantine(tmp_path):
+    lark = "/api/clients/larkhall"
+    body = (b"Date,Description,Debit Amount,Credit Amount,Sort Code,Account Number\n"
+            b"2026-10-17,Test bank credit,,12,12-34-56,12345678")
+    with TestClient(create_app(tmp_path)) as browser:
+        wrong = browser.post(lark + "/upload", files={"file": ("bank.dat", body)}).json()
+        assert wrong["new_records"] == 0
+        path = wrong["quarantine"][0]["file"]
+
+    with TestClient(create_app(tmp_path)) as browser:
+        corrected = browser.post(lark + "/upload", files={"file": ("bank.csv", body)}).json()
+        assert corrected["new_records"] == 1
+        assert corrected["duplicates"] == []
+        source, = corrected["source_files"]
+        duplicate = browser.post(lark + "/upload", files={"file": ("renamed.CSV", body)}).json()
+        assert duplicate["new_records"] == 0
+        assert duplicate["duplicates"][0]["existing"] == source
+        assert browser.get(lark + "/source", params={"file": path}).content == body
+
+    rebooted = Assurance(tmp_path)
+    sources = [r.source.file for r in rebooted.snapshots["larkhall"].records]
+    assert sources.count(source) == 1
+
+
 def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     app = create_app(tmp_path)
     lark = "/api/clients/larkhall"

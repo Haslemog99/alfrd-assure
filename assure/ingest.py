@@ -288,9 +288,10 @@ def load_sources(pack: Path, client: Client, prefix: str, exclude: set[str] | No
             if "/tom-working-papers/" in path:
                 continue
             data = archive.read(path)
-            if register:
-                register(path, data)
             reader = Reader(client, path, data, PACK_EVIDENCE)
-            records.extend(reader.rows())
+            parsed = list(reader.rows())
+            if register:
+                register(path, data, bool(parsed))
+            records.extend(parsed)
             quarantine.extend(reader.quarantine)
     return records, quarantine

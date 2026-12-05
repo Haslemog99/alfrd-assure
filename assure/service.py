@@ -151,7 +151,8 @@ class Assurance:
             excluded = {DEMO_BANK} if slug == "larkhall" else set()
             records, quarantine = load_sources(
                 pack, client, f"clients/{slug}/", excluded,
-                register=lambda path, data: self.register(slug, path, sha256(data).hexdigest(), None))
+                register=lambda path, data, readable: self.register(
+                    slug, path, sha256(data).hexdigest(), None, readable))
             loaded = self.loaded(slug)
             for path in sorted(loaded):
                 if path == DEMO_BANK or path.startswith(f"this-week/{slug}/"):
@@ -162,11 +163,12 @@ class Assurance:
                     data = (self.uploads / loaded[path]["upload_key"]).read_bytes()
                     origin = "uploaded; source not authenticated"
                 digest = sha256(data).hexdigest()
-                if digest in self.source_hashes[slug]:
+                if self.duplicate_source(slug, path, digest) is not None:
                     continue
-                self.register(slug, path, digest, loaded[path]["upload_key"])
                 reader = Reader(client, path, data, origin)
-                records.extend(reader.rows())
+                parsed = list(reader.rows())
+                self.register(slug, path, digest, loaded[path]["upload_key"], bool(parsed))
+                records.extend(parsed)
                 quarantine.extend(reader.quarantine)
             self.evaluate(client, records, quarantine)
 
@@ -174,9 +176,15 @@ class Assurance:
         return {event["path"]: event for event in self.events
                 if event["client"] == client and event["type"] == "evidence"}
 
-    def register(self, slug, path, digest, upload_key):
+    def duplicate_source(self, slug, path, digest):
+        if path in self.sources[slug]:
+            return path
+        return self.source_hashes[slug].get((digest, Path(path).suffix.lower()))
+
+    def register(self, slug, path, digest, upload_key, readable):
         self.sources[slug][path] = upload_key
-        self.source_hashes[slug].setdefault(digest, path)
+        if readable:
+            self.source_hashes[slug].setdefault((digest, Path(path).suffix.lower()), path)
 
     def source(self, slug, path):
         snap = self.snapshots[slug]
@@ -242,18 +250,19 @@ class Assurance:
         attached = []
         for path, data, origin, key in sources:
             digest = key or sha256(data).hexdigest()
-            existing = self.source_hashes[slug].get(digest)
+            existing = self.duplicate_source(slug, path, digest)
             if existing is not None:
                 duplicates.append({"file": path, "existing": existing})
                 attached.append(existing)
                 continue
             reader = Reader(before.client, path, data, origin)
-            records.extend(reader.rows())
+            parsed = list(reader.rows())
+            records.extend(parsed)
             quarantine.extend(reader.quarantine)
             if key:
                 (self.uploads / key).write_bytes(data)
             self.append({"type": "evidence", "client": slug, "path": path, "upload_key": key, "origin": origin})
-            self.register(slug, path, digest, key)
+            self.register(slug, path, digest, key, bool(parsed))
             ingested.append(path)
             attached.append(path)
         if finding_id is not None:
