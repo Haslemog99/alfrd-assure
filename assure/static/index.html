@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ALFRD ASSURE — Assurance workspace</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <aside>
+    <a href="/" class="brand"><b aria-hidden="true">A</b><span>ALFRD<strong>ASSURE</strong></span></a>
+    <div class="caps">Workspace</div>
+    <nav aria-label="Workspace"><a href="#overview">Overview</a><a href="#clients">Clients</a><a href="#queue">Work queue</a></nav>
+    <div class="aside-foot">KEANE &amp; KEITH <small>Synthetic practice · demo</small></div>
+  </aside>
+  <main>
+    <header><span>Assurance workspace</span><span class="caps">Practice view / 05 Dec 2026</span></header>
+    <section class="hero" id="overview">
+      <p class="caps">Independent assurance</p>
+      <h1>Filing readiness</h1>
+      <p>Trace proposed figures to evidence, resolve exceptions and see what changed before filing.</p>
+    </section>
+    <div id="metrics" class="metrics" aria-live="polite"></div>
+    <section class="section" id="clients">
+      <div class="heading"><div><p class="caps">01 / practice</p><h2>Client portfolio</h2></div><span>Verified deadlines from the challenge pack</span></div>
+      <div class="table-frame"><table>
+        <thead><tr><th>Client</th><th>Filing status</th><th>Open findings</th><th>Verified deadline</th><th>Coverage</th></tr></thead>
+        <tbody id="client-list"></tbody>
+      </table></div>
+    </section>
+    <section class="section" id="client-detail" hidden></section>
+    <section class="section" id="queue">
+      <div class="heading"><div><p class="caps">02 / triage</p><h2>Prioritised work queue</h2></div><span>Deadline → outcome → amount → filing impact</span></div>
+      <div id="queue-list" class="stack"></div>
+    </section>
+    <p id="notice" role="status"></p>
+  </main>
+  <dialog id="drawer"><div class="drawer-head"><h2 id="drawer-title">Evidence trace</h2><button id="close-drawer" class="button quiet">Close</button></div><div id="drawer-content"></div></dialog>
+</body>
+</html>
