@@ -63,3 +63,18 @@ def test_incomplete_market_export_stays_ask(larkhall):
     assert finding.outcome == "ASK"
     assert finding.facts["quarantined_rows"] == 1
     assert "market.csv#row 3" in finding.evidence
+
+
+def test_market_distinguishes_item_lines_within_one_sale(larkhall):
+    drink = "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW"
+    beans = "2026-10-17,Coffee Beans,Arch Rival 1kg Bag,30,t1,p1,Payment,AR"
+    rows, quarantine = read(larkhall, "market.csv", TILL, drink, beans)
+    snap = assess(larkhall, active_period(larkhall), rows, quarantine)
+    assert snap.figures["vat_output"].amount == 2
+    assert next(f for f in snap.findings if f.id == "VAT_CATEGORY:market").outcome == "SUPPORTED"
+    assert not any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)
+
+    rows, quarantine = read(larkhall, "market.csv", TILL, drink, beans, drink)
+    snap = assess(larkhall, active_period(larkhall), rows, quarantine)
+    assert next(f for f in snap.findings if f.id == "VAT_CATEGORY:market").outcome == "ASK"
+    assert any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)

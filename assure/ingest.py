@@ -212,7 +212,8 @@ class Reader:
                     yield self.record(locator, schema, row, reference=r["transactionid"], date=record_date,
                                       amount=amount, currency="GBP", amount_gbp=amount, description=r["item"],
                                       values={"category": r["category"], "event": r["eventtype"],
-                                              "payment": r["paymentid"], "sku": r.get("sku")})
+                                              "payment": r["paymentid"], "sku": r.get("sku"),
+                                              "line_id": r.get("lineitemid") or r.get("itemizationid")})
             except (ValueError, KeyError, InvalidOperation) as exc:
                 self.reject(str(exc), locator, record_date)
 

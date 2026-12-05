@@ -5,7 +5,7 @@ from email.utils import parseaddr
 import re
 
 from .ingest import bank_account
-from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record
+from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record, digest
 from .prepare import PENNY, ZERO, ids, total
 
 
@@ -41,6 +41,15 @@ def money_facts(**values):
 def signature(record):
     return (record.date, record.currency, record.amount, record.description, record.values["category"],
             Decimal(record.values["fee"]), Decimal(record.values["net"]), record.values["available"])
+
+
+def duplicate_key(record):
+    if record.kind == "till":
+        line_id = record.values.get("line_id")
+        if line_id:
+            return digest(record.source.original_reference, line_id)
+        return record.source.content_hash
+    return record.source.original_reference or record.source.content_hash
 
 
 def stripe_review(client: Client, period: Period, records: list[Record], figures: dict[str, Figure]):
@@ -161,7 +170,7 @@ def vat_review(client, period, records, figures, quarantine):
     candidate = figures.get("vat_output")
     amount_conflict = bool(hot_rows and not unknown and not contradictory and
                            (candidate is None or candidate.amount != expected_vat))
-    duplicates = len({r.source.original_reference for r in rows}) != len(rows)
+    duplicates = len({duplicate_key(r) for r in rows}) != len(rows)
     rejected = [q for q in quarantine if q.kind == "till" and
                 (q.record_date is None or period.includes(q.record_date))]
     rejected_refs = tuple(sorted({f"{q.file}#{q.locator}" if q.locator else q.file for q in rejected}))
@@ -217,7 +226,7 @@ def review(client: Client, period: Period | None, records: list[Record], figures
     by_key = defaultdict(list)
     for r in records:
         if r.kind in {"stripe_activity", "stripe_payout", "till", "bank"}:
-            key = r.source.original_reference or r.source.content_hash
+            key = duplicate_key(r)
             by_key[(r.kind, key)].append(r)
         if period and period.includes(r.date) and r.kind == "bank" and r.values.get("type") == "CPT" and (
             "UNREFERENCED_TRANSFER" in client.policies):
@@ -237,7 +246,7 @@ def review(client: Client, period: Period | None, records: list[Record], figures
             if len(rows) > 1:
                 findings.append(finding("DUPLICATE_ITEM", f"{role}-{key}", O.ASK, "Repeated transaction candidate", rows,
                                         {"role": role, "reference": key, "count": len(rows)},
-                                        "Multiple rows share a provider reference or identical bank fields.",
+                                        "Multiple rows share a provider record identifier or identical source fields.",
                                         "Confirm whether rows reflect repeated activity or overlapping exports.",
                                         question=f"Can you confirm which records for {rows[0].description} are distinct so we do not double count them?"))
     coverage = "Full return coverage is not implemented; recorded market VAT is a component only." if client.workflows else (
