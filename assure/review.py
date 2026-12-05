@@ -1,7 +1,8 @@
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
+from pathlib import PurePosixPath
 import re
 
 from .ingest import TrackedFiling, bank_account
@@ -206,11 +207,55 @@ def vat_review(client, period, records, figures, quarantine):
                    question="Can you provide the market product and VAT breakdown for the TillPoint export so we can finish classifying its sales?")
 
 
+PAYMENT_CHANGE = re.compile(r"please update our payment details|updated bank details", re.I)
+
+
+def header(record, name):
+    return next((v for k, v in record.original.get("headers", {}).items() if k.casefold() == name), "")
+
+
+def payment_change_links(records):
+    originals = defaultdict(list)
+    for r in records:
+        if r.kind == "communication" and r.source.original_reference and not re.match(r"^fwd?:", r.description, re.I):
+            if PAYMENT_CHANGE.search(r.original.get("text", "")):
+                originals[r.source.original_reference.casefold()].append(r)
+    links = {}
+    for r in records:
+        if r.kind != "communication" or not re.match(r"^fwd?:", r.description, re.I):
+            continue
+        for name in ("in-reply-to", "references"):
+            refs = re.findall(r"<[^<>\s]+>", header(r, name).casefold())
+            matches = {p.id: p for ref in refs for p in originals.get(ref, ())}
+            if len(matches) == 1:
+                links[r.id] = next(iter(matches.values()))
+                break
+            if matches:
+                break
+    return links
+
+
+def supplier_finding_id(record):
+    return f"SENDER_MISMATCH:{record.source.original_reference or record.id}"
+
+
 def document_review(records):
     emails = [r for r in records if r.kind == "communication" and "headers" in r.original]
+    links = payment_change_links(emails)
     for r in emails:
         text = r.original["text"]
-        if not re.search(r"please update our payment details|updated bank details", text, re.I):
+        parent = links.get(r.id)
+        if parent:
+            yield finding("SENDER_MISMATCH", r.source.original_reference or r.id, O.ASK,
+                          "Forwarded supplier payment-change message", [r, parent],
+                          {"forwarded_by": parseaddr(header(r, "from"))[1],
+                           "referenced_message": parent.source.original_reference},
+                          "This client forward references the original payment-change message. "
+                          "It is not independent confirmation of the supplier or the payment details.",
+                          "Review the original finding and contact the supplier via an established channel.",
+                          question="Can you verify the original supplier request via an independently established contact?")
+            continue
+        if not PAYMENT_CHANGE.search(text):
             continue
         headers = r.original["headers"]
         sender = parseaddr(headers.get("From", ""))[1].casefold()
@@ -234,6 +279,39 @@ def document_review(records):
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
 
 
+def cash_reply_links(withdrawals, records):
+    units = ("", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+    linked = defaultdict(list)
+    for reply in records:
+        if reply.kind != "communication":
+            continue
+        if ("headers" in reply.original and not re.match(r"^re:", reply.description, re.I) and
+                not (header(reply, "in-reply-to") or header(reply, "references"))):
+            continue
+        text = reply.original.get("text", "")
+        if not re.search(r"\b(?:cash|float|cash tin|change tin|cash log)\b", text, re.I):
+            continue
+        timestamp = header(reply, "date")
+        file_date = re.search(r"\d{4}-\d{2}-\d{2}", PurePosixPath(reply.source.file).name)
+        try:
+            day = (parsedate_to_datetime(timestamp).date() if timestamp else
+                   date.fromisoformat(file_date[0]) if file_date else None)
+        except ValueError:
+            continue
+        if not day:
+            continue
+        amounts = {Decimal(value.replace(",", "")) for a, b in re.findall(
+            r"(?:£|\bGBP\s+)\s*(\d[\d,]*(?:\.\d{1,2})?)\b|\b(\d[\d,]*(?:\.\d{1,2})?)\s+(?:pounds?|quid|GBP)\b",
+            text, re.I) if (value := a or b)}
+        amounts.update(Decimal(units.index(word.casefold()) * 100) for word in re.findall(
+            rf"\b({'|'.join(units[1:])})[ -]hundred\s+(?:pounds?|quid)\b", text, re.I))
+        matches = [r for r in withdrawals if r.currency == "GBP" and r.amount < 0 and
+                   0 <= (day - r.date).days <= 31 and abs(r.amount) in amounts]
+        if len(matches) == 1:
+            linked[matches[0].id].append(reply)
+    return linked
+
+
 def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine,
            tracked: TrackedFiling | None = None):
     findings = []
@@ -243,24 +321,31 @@ def review(client: Client, period: Period | None, records: list[Record], figures
         findings.append(vat_review(client, period, records, figures, quarantine))
     findings.extend(f for f in document_review(records) if f.policy in client.policies)
 
+    withdrawals = [r for r in records if period and period.includes(r.date) and r.kind == "bank" and
+                   r.values.get("type") == "CPT" and
+                   "UNREFERENCED_TRANSFER" in client.policies]
+    replies = cash_reply_links(withdrawals, records) if withdrawals else {}
     by_key = defaultdict(list)
     for r in records:
         if r.kind in {"stripe_activity", "stripe_payout", "bank"}:
             key = r.source.original_reference or r.source.content_hash
             by_key[(r.kind, key)].append(r)
-        if period and period.includes(r.date) and r.kind == "bank" and r.values.get("type") == "CPT" and (
-            "UNREFERENCED_TRANSFER" in client.policies):
-            findings.append(finding("UNREFERENCED_TRANSFER", r.id, O.ASK, "Cash withdrawal purpose", [r],
-                                    money_facts(amount=r.amount, date=r.date.isoformat(), description=r.description),
-                                    "A bank withdrawal proves movement of cash, not its business purpose.",
-                                    "Obtain a cash tin ledger entry or receipt.", amount=abs(r.amount),
-                                    question=f"Can you provide the cash log or receipt for the {abs(r.amount)} {r.currency} withdrawal on {r.date} so we can verify how it was used?"))
         if period and period.includes(r.date) and r.amount is not None and r.currency != "GBP" and (
             "FX_RATE_SOURCE" in client.policies):
             findings.append(finding("FX_RATE_SOURCE", r.id, O.ASK, "GBP conversion not established", [r],
                                     money_facts(currency=r.currency, amount=r.amount),
                                     "No independently verified GBP conversion is applied.", "Provide an applicable rate and valuation date.",
                                     question=f"Can you provide the rate and valuation date for {r.description or r.source.file} so its GBP amount can be checked?"))
+    for r in withdrawals:
+        related = replies.get(r.id, [])
+        explanation = "A bank withdrawal proves movement of cash, not its business purpose."
+        if related:
+            explanation += " A related reply or transcript is available, but is uncorroborated and does not replace a cash log or receipt."
+        findings.append(finding("UNREFERENCED_TRANSFER", r.id, O.ASK, "Cash withdrawal purpose", [r] + related,
+                                money_facts(amount=r.amount, date=r.date.isoformat(), description=r.description,
+                                            unverified_replies=len(related)),
+                                explanation, "Obtain a cash tin ledger entry or receipt.", amount=abs(r.amount),
+                                question=f"Can you provide the cash log or receipt for the {abs(r.amount)} {r.currency} withdrawal on {r.date} so we can verify how it was used?"))
     if "DUPLICATE_ITEM" in client.policies:
         for key, rows in till_duplicate_groups(r for r in records if r.kind == "till"):
             by_key[("till", key)] = rows
