@@ -88,6 +88,7 @@ async function dashboard() {
     top.append(el("b", "#" + q.rank, "rank"), badge(q.finding.outcome));
     card.append(top, button(q.finding.label, () => inspect(q.client, q.finding.id), "link"),
       button(q.name, () => select(q.client, true), "link"),
+      el("small", (q.period?.id || "No accounting period established") + " · " + q.finding.policy),
       el("p", q.reason, "muted"), el("p", q.finding.explanation),
       el("p", (q.finding.question ? "Next step: " : "Practice action: ") + q.finding.action, "muted"));
     if (q.finding.question) card.append(draftQuestion(q.finding.question));
