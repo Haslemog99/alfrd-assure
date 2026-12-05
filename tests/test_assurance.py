@@ -52,9 +52,40 @@ def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
         assert browser.get("/").status_code == 200
         portfolio = browser.get("/api/dashboard").json()
         assert len(portfolio["clients"]) == 5
-        assert portfolio["queue"][0]["finding"]["outcome"] == "CONTRADICTED"
-        assert "2027-01-07" in portfolio["queue"][0]["reason"]
-        assert portfolio["queue"][-1]["period"] is None
+        ranked = portfolio["queue"]
+        deadline_check = ranked[0]
+        assert deadline_check["client"] == "marram-moth"
+        assert deadline_check["finding"]["id"] == "FILING_COVERAGE:deadline"
+        assert "tracker date 2026-12-07" in deadline_check["reason"]
+        assert "2027-01-07" in deadline_check["finding"]["explanation"]
+        assert deadline_check["finding"]["question"] is None
+        deadline_trace = browser.get("/api/clients/marram-moth/trace/FILING_COVERAGE:deadline").json()
+        assert deadline_trace["configuration_refs"] == [
+            "firm/deadlines-tracker.xlsx#Deadlines!13", "firm/hmrc-api/vat-obligations-marram-moth.json#7"]
+        assert ranked[1]["finding"]["outcome"] == "CONTRADICTED"
+        assert "2027-01-07" in ranked[1]["reason"]
+        lark_payouts = [q for q in ranked if q["client"] == "larkhall" and q["finding"]["policy"] == "PAYOUT_NET_MISMATCH"]
+        assert [Decimal(q["finding"]["amount"]) for q in lark_payouts] == sorted(
+            (Decimal(q["finding"]["amount"]) for q in lark_payouts), reverse=True)
+        for q in lark_payouts:
+            finding = q["finding"]
+            assert "Scheduled settlement" in q["reason"]
+            assert "bank statement covering " + finding["facts"]["payout_dates"][0] in finding["question"]
+            assert f"£{Decimal(finding['amount']):,.2f}" in finding["question"]
+        assert all(q["finding"]["question"] is None for q in ranked if q["finding"]["policy"] == "SENDER_MISMATCH")
+
+        clients = {c["client"]: c for c in portfolio["clients"]}
+        for slug, scope in (("carter", "MTD IT"), ("hughes", "VAT"), ("jordan-lee", "Self Assessment"), ("marram-moth", "VAT")):
+            assert clients[slug]["filing_status"] == "REVIEW_REQUIRED"
+            client_data = browser.get("/api/clients/" + slug).json()
+            manual = next(f for f in client_data["findings"] if f["id"] == "FILING_COVERAGE:return")
+            assert manual["label"] == "Manual filing review"
+            assert scope in manual["action"] and manual["question"] is None
+        jordan = next(q for q in ranked if q["client"] == "jordan-lee")
+        carter = next(q for q in ranked if q["client"] == "carter")
+        assert jordan["period"] is None
+        assert "Self Assessment tracker date 2027-01-31" in jordan["reason"]
+        assert jordan["rank"] < carter["rank"]
         initial = browser.get(lark).json()
         assert initial["filing_status"] == "NOT_READY"
         assert {f["outcome"] for f in initial["findings"]} == {"SUPPORTED", "ASK", "CONTRADICTED"}
@@ -95,6 +126,16 @@ def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
         this_week = browser.post("/api/clients/jordan-lee/fixture/this-week").json()
         assert this_week["new_records"] > 0
         assert any(source.endswith(".json") for source in this_week["source_files"])
+        assert browser.post("/api/clients/hughes/fixture/this-week").json()["new_records"] > 0
+        for slug, groups in (("hughes", 37), ("jordan-lee", 6)):
+            url = "/api/clients/" + slug
+            opened = [f for f in browser.get(url).json()["findings"] if f["policy"] == "DUPLICATE_ITEM"]
+            assert [f["id"] for f in opened] == ["DUPLICATE_ITEM:bank-overlap"]
+            assert opened[0]["facts"]["groups"] == groups and opened[0]["question"] is None
+            duplicate_trace = browser.get(url + "/trace/DUPLICATE_ITEM:bank-overlap").json()
+            trace_rows = duplicate_trace["records"]
+            assert len(trace_rows) == 2 * groups
+            assert set(opened[0]["facts"]["source_files"]) == {r["source"]["file"] for r in trace_rows}
         assert browser.post(lark + "/reassess").json()["filing_status"] == "NOT_READY"
     rebooted = Assurance(tmp_path)
     assert rebooted.snapshots["larkhall"].figures["bank"].amount == Decimal("23907.27")

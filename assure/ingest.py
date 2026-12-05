@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 import csv
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from email import policy
@@ -11,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 from zipfile import ZipFile
 
+from openpyxl import load_workbook
 from pypdf import PdfReader
 
 from .models import Client, Period, Quarantine, Record, Source, digest
@@ -29,6 +31,39 @@ COMMON_POLICIES = (
     "DUPLICATE_ITEM", "UNREFERENCED_TRANSFER", "UNTRUSTED_INSTRUCTIONS",
     "FX_RATE_SOURCE", "SENDER_MISMATCH", "FILING_COVERAGE",
 )
+DEADLINES_TRACKER = "firm/deadlines-tracker.xlsx"
+
+
+@dataclass(frozen=True)
+class TrackedFiling:
+    regime: str
+    period: str
+    deadline: date
+    evidence: str
+
+
+def tracked_filings(archive: ZipFile, today: date) -> dict[tuple[str, str], TrackedFiling]:
+    if DEADLINES_TRACKER not in archive.namelist():
+        return {}
+    workbook = load_workbook(BytesIO(archive.read(DEADLINES_TRACKER)), read_only=True, data_only=True)
+    filings = {}
+    try:
+        for row, (name, obligation, period, due, _, status, _) in enumerate(
+            workbook["Deadlines"].iter_rows(min_row=2, max_col=7, values_only=True), 2
+        ):
+            if not obligation or not due or status in {"Paid", "Submitted"}:
+                continue
+            regime = ("VAT" if obligation.startswith("VAT Return") else
+                      "MTD IT" if obligation.startswith("MTD Income Tax Quarterly Update") else
+                      "Self Assessment" if obligation.startswith("Self Assessment") and "Return" in obligation else None)
+            deadline = iso(due)
+            if regime and deadline >= today:
+                key = name, regime
+                if key not in filings or deadline < filings[key].deadline:
+                    filings[key] = TrackedFiling(regime, period, deadline, f"{DEADLINES_TRACKER}#Deadlines!{row}")
+    finally:
+        workbook.close()
+    return filings
 
 
 def iso(value: str) -> date:

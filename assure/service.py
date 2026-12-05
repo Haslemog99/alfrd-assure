@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import networkx as nx
 
 from .graph import build_graph, trace
-from .ingest import PACK, Reader, client_configs, load_sources
+from .ingest import PACK, Reader, TrackedFiling, client_configs, load_sources, tracked_filings
 from .models import Client, Figure, Finding, Outcome, Period, Quarantine, Record, utcnow
 from .prepare import prepare
 from .review import POLICIES, gate, review
@@ -35,19 +35,22 @@ class Snapshot:
     quarantine: list[Quarantine]
     figures: dict[str, Figure]
     findings: list[Finding]
+    tracked_filing: TrackedFiling | None = None
     graph: nx.MultiDiGraph | None = None
 
     def summary(self):
         return {"client": self.client.id, "name": self.client.name, "period": self.period,
+                "tracked_filing": self.tracked_filing,
                 "filing_status": gate(self.findings), "records": len(self.records),
                 "quarantine_count": len(self.quarantine), "workflow": "Partial filing" if self.client.workflows else "Ingestion only",
                 "open_count": sum(f.outcome != Outcome.SUPPORTED for f in self.findings)}
 
 
-def assess(client, period, records, quarantine):
+def assess(client, period, records, quarantine, tracked=None):
     sorted_records = sorted(records, key=lambda r: (r.source.file, r.source.locator, r.id))
     figures = prepare(client, period, sorted_records)
-    return Snapshot(client, period, sorted_records, quarantine, figures, review(client, period, sorted_records, figures))
+    findings = review(client, period, sorted_records, figures, tracked)
+    return Snapshot(client, period, sorted_records, quarantine, figures, findings, tracked)
 
 
 def changes(before: Snapshot, after: Snapshot, new: list[Record]):
@@ -92,16 +95,29 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
 def queue(snapshots):
     entries = []
     for snap in snapshots:
-        deadline = snap.period.deadline if snap.period else None
         for f in snap.findings:
             if f.outcome == Outcome.SUPPORTED:
                 continue
+            period = snap.period
+            tracked = snap.tracked_filing
+            deadline = period.deadline if period else None
+            if tracked and (f.id == "FILING_COVERAGE:deadline" or (not period and f.id == "FILING_COVERAGE:return")):
+                deadline = tracked.deadline
+                due = f"{tracked.regime} tracker date {deadline} · Confirm with filing records"
+            elif deadline:
+                due = f"{period.regime} obligation due {deadline} (HMRC export)"
+            else:
+                due = "No filing deadline linked to this item"
             key = (deadline or date.max, 0 if f.outcome == Outcome.CONTRADICTED else 1,
                    f.amount is None, -abs(f.amount or Decimal(0)), not f.blocking, snap.client.id, f.id)
-            reason = f"{'Due ' + deadline.isoformat() if deadline else 'No verified deadline'} · {f.outcome}"
-            reason += f" · £{abs(f.amount):,.2f} at stake" if f.amount is not None else " · Amount not established"
-            reason += " · Blocks filing" if f.blocking else ""
-            entries.append((key, {"client": snap.client.id, "name": snap.client.name, "period": snap.period,
+            reason = due
+            if f.amount is not None:
+                amount_label = ("Scheduled settlement" if "payout_id" in f.facts else
+                                "Observed bank credit" if "bank_credits" in f.facts else "Amount referenced")
+                reason += f" · {amount_label} £{abs(f.amount):,.2f}"
+            if f.blocking and snap.client.workflows:
+                reason += " · Filing blocker"
+            entries.append((key, {"client": snap.client.id, "name": snap.client.name, "period": period,
                                   "finding": f, "reason": reason}))
     return [{"rank": i, **item} for i, (_, item) in enumerate(sorted(entries, key=lambda e: e[0]), 1)]
 
@@ -118,6 +134,7 @@ class Assurance:
         self.events = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
         with ZipFile(pack) as archive:
             self.clients = client_configs(archive)
+            self.tracked_filings = tracked_filings(archive, DEMO_DATE)
         self.snapshots = {}
         self.latest_impact = {}
         for slug, client in self.clients.items():
@@ -153,7 +170,11 @@ class Assurance:
         return [event for event in self.events if event["client"] == slug and event["type"] == "decision"]
 
     def evaluate(self, client, records, quarantine, *, force_id=None):
-        snapshot = assess(client, active_period(client), records, quarantine)
+        period = active_period(client)
+        tracked = self.tracked_filings.get((client.name, period.regime if period else "Self Assessment"))
+        if period and tracked and period.deadline and tracked.deadline >= period.deadline:
+            tracked = None
+        snapshot = assess(client, period, records, quarantine, tracked)
         decisions = self.decisions(client.id)
         previous = {e["finding_id"]: e for e in decisions}
         for f in snapshot.findings:
