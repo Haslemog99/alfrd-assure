@@ -93,6 +93,7 @@ class Reader:
         self.data = data
         self.origin = origin
         self.quarantine: list[Quarantine] = []
+        self.csv_schema: str | None = None
 
     def record(self, locator: str, kind: str, original: dict, *, reference: str | None = None,
                limitation: str | None = None, **fields) -> Record:
@@ -105,8 +106,9 @@ class Reader:
                       accounting_period=period, original=original,
                       extraction_status="limited" if limitation else "parsed", **fields)
 
-    def reject(self, reason: str, locator: str | None = None) -> None:
-        self.quarantine.append(Quarantine(file=self.path, locator=locator, reason=reason))
+    def reject(self, reason: str, locator: str | None = None, record_date: date | None = None) -> None:
+        self.quarantine.append(Quarantine(file=self.path, locator=locator, reason=reason,
+                                          kind=self.csv_schema, record_date=record_date))
 
     def rows(self) -> Iterator[Record]:
         suffix = PurePosixPath(self.path).suffix.lower()
@@ -169,8 +171,10 @@ class Reader:
             schema = "till"
         else:
             raise ValueError("CSV header does not match a supported financial schema")
+        self.csv_schema = schema
         for row in data:
             locator = f"row {data.line_num}"
+            record_date = None
             try:
                 if None in row or any(v is None for v in row.values()):
                     raise ValueError("Row length does not match header")
@@ -203,13 +207,14 @@ class Reader:
                                       amount=amount, currency=currency, amount_gbp=amount if currency == "GBP" else None,
                                       values=values)
                 else:
+                    record_date = iso(r["date"])
                     amount = money(r["netsales"])
-                    yield self.record(locator, schema, row, reference=r["transactionid"], date=iso(r["date"]),
+                    yield self.record(locator, schema, row, reference=r["transactionid"], date=record_date,
                                       amount=amount, currency="GBP", amount_gbp=amount, description=r["item"],
                                       values={"category": r["category"], "event": r["eventtype"],
                                               "payment": r["paymentid"], "sku": r.get("sku")})
             except (ValueError, KeyError, InvalidOperation) as exc:
-                self.reject(str(exc), locator)
+                self.reject(str(exc), locator, record_date)
 
     def json_rows(self) -> Iterator[Record]:
         value = json.loads(self.data)

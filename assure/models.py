@@ -61,6 +61,8 @@ class Quarantine(BaseModel):
     file: str
     locator: str | None = None
     reason: str
+    kind: str | None = None
+    record_date: Date | None = None
 
 
 class Period(BaseModel):

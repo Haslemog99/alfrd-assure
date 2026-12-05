@@ -142,7 +142,7 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
                   question="Can you provide complete Stripe activity and allocation exports so we can corroborate your sales, adjustments and fees?")
 
 
-def vat_review(client, period, records, figures):
+def vat_review(client, period, records, figures, quarantine):
     rows = [r for r in records if r.kind == "till" and period.includes(r.date)]
     hot = {"flat white", "batch filter coffee", "double espresso", "hot chocolate"}
     contradictory, unknown, hot_rows, bean_rows = [], [], [], []
@@ -162,14 +162,18 @@ def vat_review(client, period, records, figures):
     amount_conflict = bool(hot_rows and not unknown and not contradictory and
                            (candidate is None or candidate.amount != expected_vat))
     duplicates = len({r.source.original_reference for r in rows}) != len(rows)
+    rejected = [q for q in quarantine if q.kind == "till" and
+                (q.record_date is None or period.includes(q.record_date))]
+    rejected_refs = tuple(sorted({f"{q.file}#{q.locator}" if q.locator else q.file for q in rejected}))
     outcome = O.CONTRADICTED if contradictory or amount_conflict else (
-        O.ASK if not rows or unknown or duplicates or not client.vat_registered or not client.vat_scheme else O.SUPPORTED)
+        O.ASK if not rows or unknown or duplicates or rejected or not client.vat_registered or not client.vat_scheme else O.SUPPORTED)
     return finding("VAT_CATEGORY", "market", outcome, "Recorded market VAT categories", rows,
                    money_facts(hot_drink_gross=total(r.amount for r in hot_rows), bean_gross=total(r.amount for r in bean_rows),
-                               expected_output_vat=expected_vat, unclassified=len(unknown), contradictory=len(contradictory)),
+                               expected_output_vat=expected_vat, unclassified=len(unknown), contradictory=len(contradictory),
+                               quarantined_rows=len(rejected)),
                    "Hot drinks are standard-rated and evidenced roasted beans zero-rated. Blank TillPoint tax values do not imply zero VAT.",
                    "Verify the affected item descriptions, VAT registration and market item export.",
-                   figures=("market_hot", "market_beans", "vat_output"), evidence=(client.profile,),
+                   figures=("market_hot", "market_beans", "vat_output"), evidence=(client.profile, *rejected_refs),
                    question="Can you provide the market product and VAT breakdown for the TillPoint export so we can finish classifying its sales?")
 
 
@@ -202,12 +206,12 @@ def document_review(records):
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
 
 
-def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure]):
+def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine):
     findings = []
     if period and "stripe" in client.workflows and "PAYOUT_NET_MISMATCH" in client.policies:
         findings.extend(stripe_review(client, period, records, figures))
     if period and "market_vat" in client.workflows and "VAT_CATEGORY" in client.policies:
-        findings.append(vat_review(client, period, records, figures))
+        findings.append(vat_review(client, period, records, figures, quarantine))
     findings.extend(f for f in document_review(records) if f.policy in client.policies)
 
     by_key = defaultdict(list)

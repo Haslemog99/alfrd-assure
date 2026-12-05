@@ -15,6 +15,7 @@ def larkhall():
 
 STRIPE = "balance_transaction_id,created,gross,fee,net,currency,reporting_category,description"
 BANK = "Date,Description,Debit Amount,Credit Amount,Sort Code,Account Number"
+TILL = "Date,Category,Item,Net Sales,Transaction ID,Payment ID,Event Type,SKU"
 
 
 def read(client, path, header, *lines):
@@ -51,3 +52,14 @@ def test_payout_cannot_predate_its_transaction(larkhall):
     findings = {f.id: f for f in snap.findings}
     assert findings["PAYOUT_NET_MISMATCH:po_a"].outcome == "CONTRADICTED"
     assert findings["PERIOD_BOUNDARY:stripe"].facts["carry_in_lines"] == 0
+
+
+def test_incomplete_market_export_stays_ask(larkhall):
+    rows, quarantine = read(larkhall, "market.csv", TILL,
+                            "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW",
+                            "2026-10-17,Hot Drinks,Flat White,bad-amount,t2,p2,Payment,FW")
+    snap = assess(larkhall, active_period(larkhall), rows, quarantine)
+    finding = next(f for f in snap.findings if f.id == "VAT_CATEGORY:market")
+    assert finding.outcome == "ASK"
+    assert finding.facts["quarantined_rows"] == 1
+    assert "market.csv#row 3" in finding.evidence

@@ -47,7 +47,7 @@ class Snapshot:
 def assess(client, period, records, quarantine):
     sorted_records = sorted(records, key=lambda r: (r.source.file, r.source.locator, r.id))
     figures = prepare(client, period, sorted_records)
-    return Snapshot(client, period, sorted_records, quarantine, figures, review(client, period, sorted_records, figures))
+    return Snapshot(client, period, sorted_records, quarantine, figures, review(client, period, sorted_records, figures, quarantine))
 
 
 def changes(before: Snapshot, after: Snapshot, new: list[Record]):
