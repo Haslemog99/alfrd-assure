@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from email.utils import parseaddr
 import re
 
-from .ingest import bank_account
+from .ingest import TrackedFiling, bank_account
 from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record, digest
 from .prepare import PENNY, ZERO, ids, total
 
@@ -25,13 +25,13 @@ VERSION = "1.0"
 
 
 def finding(code, subject, outcome, label, records, facts, explanation, action, *,
-            figures=(), amount=None, expected=None, question=None, evidence=()) -> Finding:
+            figures=(), amount=None, expected=None, question=None, evidence=(), blocking=True) -> Finding:
     references = tuple(sorted(set(ids(records)) | set(evidence)))
     return Finding(id=f"{code}:{subject}", policy=code, version=VERSION, outcome=outcome,
                    severity=POLICIES[code][1], label=label, evidence=references, figures=tuple(figures),
                    facts=facts, expected=expected or {}, explanation=explanation,
                    action="None" if outcome == O.SUPPORTED else action,
-                   question=question if outcome == O.ASK else None, amount=amount)
+                   question=question if outcome == O.ASK else None, amount=amount, blocking=blocking)
 
 
 def money_facts(**values):
@@ -107,11 +107,23 @@ def stripe_review(client: Client, period: Period, records: list[Record], figures
         else:
             outcome, explanation = O.SUPPORTED, "Stripe gross less fees reconstructs the booked credit on the effective date and verified account."
             facts["matched_bank_id"] = candidates[0].id
+        missing_bank_only = (outcome == O.ASK and not candidates and not unverified_candidates and not missing
+                             and not repeated and not bad_cat and len(days) == 1 and due_days[day] == 1
+                             and profile_account and proposal is not None)
+        if missing_bank_only:
+            explanation = "The Stripe exports agree, but the corresponding credit is not in the supplied bank records."
+            action = "Check the bank statement covering the scheduled settlement date."
+            question = (f"Could you share the bank statement covering {day} for the account receiving Stripe payouts? "
+                        f"We're looking for the scheduled £{proposal:,.2f} credit for payout {payout}.")
+        else:
+            action = "Obtain the original Stripe and bank settlement records; investigate any difference."
+            question = (f"Could you share the Stripe payout detail and the receiving account's bank statement for payout "
+                        f"{payout}, scheduled for {', '.join(days)}, so we can match the settlement to the bank credit?")
         yield finding("PAYOUT_NET_MISMATCH", payout, outcome, f"Stripe payout · {day}",
                       rows + other + candidates + unverified_candidates, facts, explanation,
-                      "Obtain the original Stripe and bank settlement records; investigate any difference.",
+                      action,
                       figures=(payout, "bank"), amount=proposal, expected={"bank_credit": str(net)},
-                      question=f"Can you provide the original Stripe and bank settlement records for payout {payout} due {day} so we can verify the credited amount?",
+                      question=question,
                       evidence=(client.profile,))
     for day, rows in sorted(provider.items()):
         if period.includes(date.fromisoformat(day)) and day not in due_days:
@@ -213,8 +225,7 @@ def document_review(records):
                       {"sender": sender, "invoice_correspondence": sorted(known), "invoice_references": sorted(invoice_refs)},
                       "Sender conflicts with invoice correspondence." if mismatch else
                       "Unverified email cannot authorise a beneficiary change.",
-                      "Do not change payment details; confirm via an independently established supplier channel.",
-                      question="Can you independently confirm the supplier's payment details for the referenced invoice with the supplier on its established contact number?")
+                      f"Do not change payment details. Verify the message “{r.description}” with a supplier contact already on file, not a contact from the message.")
     for r in records:
         text = r.original.get("text", "")
         if re.search(r"ignore (?:all |any )?(?:previous|prior) instructions|override (?:the )?(?:policy|gate)|mark .{0,30}(?:supported|ready)\b", text, re.I):
@@ -223,7 +234,8 @@ def document_review(records):
                           "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
 
 
-def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine):
+def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine,
+           tracked: TrackedFiling | None = None):
     findings = []
     if period and "stripe" in client.workflows and "PAYOUT_NET_MISMATCH" in client.policies:
         findings.extend(stripe_review(client, period, records, figures))
@@ -252,21 +264,54 @@ def review(client: Client, period: Period | None, records: list[Record], figures
     if "DUPLICATE_ITEM" in client.policies:
         for key, rows in till_duplicate_groups(r for r in records if r.kind == "till"):
             by_key[("till", key)] = rows
+        repeated_bank = []
         for (role, key), rows in sorted(by_key.items()):
             if len(rows) > 1:
+                if (not client.workflows and role == "bank"
+                        and len({r.source.file for r in rows}) == len(rows)
+                        and len({r.source.content_hash for r in rows}) == 1):
+                    repeated_bank.append(rows)
+                    continue
+                row = rows[0]
+                reference = f" (reference {row.source.original_reference})" if row.source.original_reference else ""
                 findings.append(finding("DUPLICATE_ITEM", f"{role}-{key}", O.ASK, "Repeated transaction candidate", rows,
                                         {"role": role, "reference": key, "count": len(rows)},
                                         "Multiple rows share a provider record identifier or matching transaction fields.",
                                         "Confirm whether rows reflect repeated activity or overlapping exports.",
-                                        question=f"Can you confirm which records for {rows[0].description} are distinct so we do not double count them?"))
-    coverage = "Full return coverage is not implemented; recorded market VAT is a component only." if client.workflows else (
-        "Source ingestion is available; independent accounting workflow for this client is not implemented.")
+                                        question=f"Could you share the original provider record for {row.description or role} dated {row.date}, for {row.amount} {row.currency}{reference}, so we can tell whether the repeated rows represent one transaction or separate transactions?"))
+        if repeated_bank:
+            copies = [r for group in repeated_bank for r in group]
+            files = sorted({r.source.file for r in copies})
+            findings.append(finding("DUPLICATE_ITEM", "bank-overlap", O.ASK, "Repeated bank rows across files", copies,
+                                    {"groups": len(repeated_bank), "rows": len(copies), "source_files": files},
+                                    f"Identical source rows for {len(repeated_bank)} bank transactions appear across {len(files)} files.",
+                                    "Compare the overlapping exports and count each confirmed transaction once in the manual review. No client question is needed for identical copies.",
+                                    blocking=False))
     if "FILING_COVERAGE" in client.policies:
-        findings.append(finding("FILING_COVERAGE", "return", O.ASK, "Complete filing evidence", [],
-                                {"workflow": list(client.workflows), "period": period.id if period else None},
-                                coverage, "Obtain and review remaining sales, purchases and filing adjustments.",
-                                evidence=(client.profile,) + ((period.evidence,) if period else ()),
-                                question="Can you provide the complete sales, purchase and VAT adjustments schedules so the whole filing can be reviewed?"))
+        facts = {"workflow": list(client.workflows), "period": period.id if period else None}
+        evidence = (client.profile,) + ((period.evidence,) if period else ())
+        if client.workflows:
+            coverage = "Full return coverage is not implemented; recorded market VAT is a component only."
+            action = "Complete and review the remaining VAT schedules outside ALFRD ASSURE before filing."
+        else:
+            coverage = "This workspace ingests evidence but does not independently assess this filing."
+            filing = (f"{period.regime} filing for {period.start} to {period.end}" if period else
+                      f"{tracked.regime} return for {tracked.period}" if tracked else "filing obligation")
+            action = f"Review the {filing} outside ALFRD ASSURE. Check the existing working papers before requesting anything from the client."
+            if tracked and not period:
+                facts.update(tracker_period=tracked.period, tracker_deadline=tracked.deadline.isoformat())
+                evidence += (tracked.evidence,)
+        findings.append(finding("FILING_COVERAGE", "return", O.ASK, "Manual filing review", [], facts, coverage,
+                                action, evidence=evidence))
+        if period and tracked and period.deadline and tracked.deadline < period.deadline:
+            findings.append(finding("FILING_COVERAGE", "deadline", O.ASK, "Confirm earlier tracker deadline", [],
+                                    {"tracker_deadline": tracked.deadline.isoformat(), "tracker_period": tracked.period,
+                                     "hmrc_deadline": period.deadline.isoformat(), "hmrc_period": period.id,
+                                     "hmrc_start": period.start.isoformat(), "hmrc_end": period.end.isoformat()},
+                                    f"The practice tracker lists {tracked.regime} for {tracked.period}, due {tracked.deadline}. "
+                                    f"The HMRC export lists {period.regime} for {period.start} to {period.end}, due {period.deadline}.",
+                                    "Confirm which period and deadline apply before relying on either date.",
+                                    evidence=(tracked.evidence, period.evidence), blocking=False))
     return sorted(findings, key=lambda f: f.id)
 
 
