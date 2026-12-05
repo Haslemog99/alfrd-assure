@@ -261,6 +261,7 @@ def test_superseded_attachment_still_shows_its_records(api):
     assert response.status_code == 200
     api.post(f"{LARKHALL}/fixture/bank").raise_for_status()
     trace = api.get(f"{LARKHALL}/trace/{target}").json()
+    assert trace["attachments"][target] == [DEMO_BANK]
     assert trace["attached_records"] and {r["source"]["file"] for r in trace["attached_records"]} == {DEMO_BANK}
 
 
@@ -270,3 +271,7 @@ def test_impact_links_only_to_records_that_still_trace(api):
     assert impact["record_labels"]
     for record_id in impact["record_labels"]:
         assert api.get(f"{LARKHALL}/trace/{record_id}").status_code == 200
+    removed = impact["removed_record_labels"]
+    assert removed and all("upload/" in text for text in removed.values())
+    shown = {ref for item in impact["findings"] for ref in item["previous_evidence"] + item["new_evidence"]}
+    assert shown <= impact["record_labels"].keys() | removed.keys() | {r for r in shown if not r.isalnum()}

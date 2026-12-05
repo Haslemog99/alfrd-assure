@@ -103,10 +103,11 @@ def changes(before: Snapshot, after: Snapshot, new: list[Record]):
             affected.update(nx.ancestors(after.graph, node))
     refs = {ref for item in changed + unchanged + updated
             for key in ("previous_evidence", "new_evidence") for ref in item[key]}
-    labels = {r.id: f"{r.description or r.kind} · {r.source.file} · {r.source.locator}"
-              for r in after.records if r.id in refs}
+    label = lambda r: f"{r.description or r.kind} · {r.source.file} · {r.source.locator}"
+    labels = {r.id: label(r) for r in after.records if r.id in refs}
+    removed = {r.id: label(r) for r in before.records if r.id in refs and r.id not in labels}
     return {"new_records": len(new), "changed": changed, "unchanged": unchanged, "findings": updated,
-            "record_labels": labels,
+            "record_labels": labels, "removed_record_labels": removed,
             "direct_dependencies": sorted(n for n in affected if n.startswith("figure:") or n in new_findings),
             "source_files": sorted({r.source.file for r in new}), "previous_status": gate(before.findings),
             "current_status": gate(after.findings)}
@@ -388,8 +389,10 @@ class Assurance:
         relationships = trace(snapshot.graph, f"figure:{node}" if figure else node)
         linked = {edge["to"] for edge in relationships
                   if edge["relationship"] == "REFERS_TO_FINDING" and edge["from"] in finding_ids}
-        attachments = self.attachments(slug, finding_ids)
-        attached_paths = {self.source_aliases[slug].get(path, path) for paths in attachments.values() for path in paths}
+        aliases = self.source_aliases[slug]
+        attachments = {fid: list(dict.fromkeys(aliases.get(p, p) for p in paths))
+                       for fid, paths in self.attachments(slug, finding_ids).items()}
+        attached_paths = {path for paths in attachments.values() for path in paths}
         return {"figure": figure, "record": record, "findings": findings,
                 "records": [r for r in snapshot.records if r.id in ids],
                 "attached_records": [r for r in snapshot.records if r.source.file in attached_paths],
