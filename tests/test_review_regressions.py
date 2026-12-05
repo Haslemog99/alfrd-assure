@@ -107,3 +107,16 @@ def test_market_distinct_line_ids_preserve_identical_items(larkhall):
     snap = assess(larkhall, active_period(larkhall), rows, [])
     assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == "SUPPORTED"
     assert not any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)
+
+
+@pytest.mark.parametrize("bad_date,outcome", [("2026-08-22", "SUPPORTED"), ("2026-10-17", "ASK")])
+def test_market_quarantine_uses_date_even_when_row_has_wrong_length(larkhall, bad_date, outcome):
+    rows, quarantine = read(larkhall, "mixed.csv", TILL,
+                            "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW",
+                            f"{bad_date},Hot Drinks,Flat White,12,t2,p2,Payment")
+    assert len(rows) == 1
+    assert [(q.locator, q.record_date.isoformat(), q.reason) for q in quarantine] == [
+        ("row 3", bad_date, "Row length does not match header"),
+    ]
+    snap = assess(larkhall, active_period(larkhall), rows, quarantine)
+    assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == outcome
