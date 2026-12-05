@@ -87,3 +87,23 @@ def test_ambiguous_same_day_candidate_is_not_a_contradiction(larkhall):
     assert {f.id: f.outcome for f in snap.findings if f.policy == "PAYOUT_NET_MISMATCH"} == {
         "PAYOUT_NET_MISMATCH:po_a": "ASK", "PAYOUT_NET_MISMATCH:po_b": "ASK",
     }
+
+
+@pytest.mark.parametrize("optional_header,optional_value", [("", ""), (",Line Item ID", ",line-1")])
+def test_market_reexport_with_changed_optional_columns_is_not_supported(larkhall, optional_header, optional_value):
+    line = "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment"
+    first, _ = read(larkhall, "first.csv", TILL, line + ",FW")
+    reexport, _ = read(larkhall, "second.csv", TILL.removesuffix(",SKU") + optional_header,
+                       line.replace(",12,", ",12.00,") + optional_value)
+    snap = assess(larkhall, active_period(larkhall), first + reexport, [])
+    assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == "ASK"
+    duplicate = next(f for f in snap.findings if f.policy == "DUPLICATE_ITEM")
+    assert set(duplicate.evidence) == {first[0].id, reexport[0].id}
+
+
+def test_market_distinct_line_ids_preserve_identical_items(larkhall):
+    line = "2026-10-17,Hot Drinks,Flat White,12,t1,p1,Payment,FW"
+    rows, _ = read(larkhall, "first.csv", TILL + ",Line Item ID", line + ",line-1", line + ",line-2")
+    snap = assess(larkhall, active_period(larkhall), rows, [])
+    assert next(f for f in snap.findings if f.policy == "VAT_CATEGORY").outcome == "SUPPORTED"
+    assert not any(f.policy == "DUPLICATE_ITEM" for f in snap.findings)

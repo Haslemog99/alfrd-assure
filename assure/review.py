@@ -43,13 +43,20 @@ def signature(record):
             Decimal(record.values["fee"]), Decimal(record.values["net"]), record.values["available"])
 
 
-def duplicate_key(record):
-    if record.kind == "till":
-        line_id = record.values.get("line_id")
+def till_duplicate_groups(records):
+    by_line, by_item = defaultdict(list), defaultdict(list)
+    for r in records:
+        line_id = (r.values.get("line_id") or "").strip()
         if line_id:
-            return digest(record.source.original_reference, line_id)
-        return record.source.content_hash
-    return record.source.original_reference or record.source.content_hash
+            by_line[digest(r.source.original_reference, line_id)].append(r)
+        by_item[digest(r.source.original_reference, r.date, r.values["payment"], r.values["event"],
+                       r.description, r.values["category"], r.amount.normalize())].append(r)
+    for key, rows in by_line.items():
+        if len(rows) > 1:
+            yield f"line-{key}", rows
+    for key, rows in by_item.items():
+        if len(rows) > 1 and any(not (r.values.get("line_id") or "").strip() for r in rows):
+            yield f"item-{key}", rows
 
 
 def stripe_review(client: Client, period: Period, records: list[Record], figures: dict[str, Figure]):
@@ -171,7 +178,7 @@ def vat_review(client, period, records, figures, quarantine):
     candidate = figures.get("vat_output")
     amount_conflict = bool(hot_rows and not unknown and not contradictory and
                            (candidate is None or candidate.amount != expected_vat))
-    duplicates = len({duplicate_key(r) for r in rows}) != len(rows)
+    duplicates = any(till_duplicate_groups(rows))
     rejected = [q for q in quarantine if q.kind == "till" and
                 (q.record_date is None or period.includes(q.record_date))]
     rejected_refs = tuple(sorted({f"{q.file}#{q.locator}" if q.locator else q.file for q in rejected}))
@@ -226,8 +233,8 @@ def review(client: Client, period: Period | None, records: list[Record], figures
 
     by_key = defaultdict(list)
     for r in records:
-        if r.kind in {"stripe_activity", "stripe_payout", "till", "bank"}:
-            key = duplicate_key(r)
+        if r.kind in {"stripe_activity", "stripe_payout", "bank"}:
+            key = r.source.original_reference or r.source.content_hash
             by_key[(r.kind, key)].append(r)
         if period and period.includes(r.date) and r.kind == "bank" and r.values.get("type") == "CPT" and (
             "UNREFERENCED_TRANSFER" in client.policies):
@@ -243,11 +250,13 @@ def review(client: Client, period: Period | None, records: list[Record], figures
                                     "No independently verified GBP conversion is applied.", "Provide an applicable rate and valuation date.",
                                     question=f"Can you provide the rate and valuation date for {r.description or r.source.file} so its GBP amount can be checked?"))
     if "DUPLICATE_ITEM" in client.policies:
+        for key, rows in till_duplicate_groups(r for r in records if r.kind == "till"):
+            by_key[("till", key)] = rows
         for (role, key), rows in sorted(by_key.items()):
             if len(rows) > 1:
                 findings.append(finding("DUPLICATE_ITEM", f"{role}-{key}", O.ASK, "Repeated transaction candidate", rows,
                                         {"role": role, "reference": key, "count": len(rows)},
-                                        "Multiple rows share a provider record identifier or identical source fields.",
+                                        "Multiple rows share a provider record identifier or matching transaction fields.",
                                         "Confirm whether rows reflect repeated activity or overlapping exports.",
                                         question=f"Can you confirm which records for {rows[0].description} are distinct so we do not double count them?"))
     coverage = "Full return coverage is not implemented; recorded market VAT is a component only." if client.workflows else (
