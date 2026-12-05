@@ -253,3 +253,12 @@ def test_till_upload_with_duplicate_headers_keeps_market_vat_open(api):
     impact = upload(api, "till.csv", data)
     assert impact["quarantine"][0]["kind"] == "till"
     assert before["outcome"] == "SUPPORTED" and findings(api)["VAT_CATEGORY:market"]["outcome"] == "ASK"
+
+
+def test_superseded_attachment_still_shows_its_records(api):
+    target = next(k for k in findings(api) if k.startswith("PAYOUT_NET_MISMATCH:po_1TmLk202611"))
+    response = api.post(f"{LARKHALL}/upload", params={"finding": target}, files={"file": ("nov.csv", pack(DEMO_BANK))})
+    assert response.status_code == 200
+    api.post(f"{LARKHALL}/fixture/bank").raise_for_status()
+    trace = api.get(f"{LARKHALL}/trace/{target}").json()
+    assert trace["attached_records"] and {r["source"]["file"] for r in trace["attached_records"]} == {DEMO_BANK}

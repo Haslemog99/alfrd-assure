@@ -177,6 +177,7 @@ class Assurance:
             for path in loaded:
                 if path in replaced:
                     self.sources[slug][path] = loaded[path]["upload_key"]
+                    self.source_aliases[slug][path] = replaced[path]
                     quarantine.append(superseded(path, replaced[path]))
                     continue
                 if path == DEMO_BANK or path.startswith(f"this-week/{slug}/"):
@@ -304,6 +305,7 @@ class Assurance:
             if copy:
                 prior_records = [r for r in prior_records if r.source.file != copy]
                 quarantine.append(superseded(copy, path))
+                self.source_aliases[slug][copy] = path
                 self.append({"type": "superseded", "client": slug, "path": copy, "by": path})
             parsed, rejected, existing = self.read_source(before.client, path, data, origin, digest)
             if existing is not None:
@@ -387,7 +389,7 @@ class Assurance:
         linked = {edge["to"] for edge in relationships
                   if edge["relationship"] == "REFERS_TO_FINDING" and edge["from"] in finding_ids}
         attachments = self.attachments(slug, finding_ids)
-        attached_paths = {path for paths in attachments.values() for path in paths}
+        attached_paths = {self.source_aliases[slug].get(path, path) for paths in attachments.values() for path in paths}
         return {"figure": figure, "record": record, "findings": findings,
                 "records": [r for r in snapshot.records if r.id in ids],
                 "attached_records": [r for r in snapshot.records if r.source.file in attached_paths],
