@@ -163,10 +163,10 @@ class Assurance:
                     origin = "uploaded; source not authenticated"
                 digest = sha256(data).hexdigest()
                 parsed, rejected, existing = self.read_source(client, path, data, origin, digest)
+                self.register(slug, path, digest, loaded[path]["upload_key"])
                 if existing is not None:
                     continue
                 records.extend(parsed)
-                self.register(slug, path, digest, loaded[path]["upload_key"])
                 quarantine.extend(rejected)
             self.evaluate(client, records, quarantine)
 

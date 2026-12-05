@@ -125,6 +125,30 @@ def test_withdrawn_finding_attachment_is_retrievable_from_history(tmp_path):
         assert browser.get(lark + "/source", params={"file": attached["path"]}).content == payout
 
 
+def test_saved_quarantined_attachment_is_viewable_after_deduplicated_replay(tmp_path):
+    slug = "larkhall"
+    lark = "/api/clients/" + slug
+    body = b"Quarantined attachment bytes"
+    with TestClient(create_app(tmp_path)) as browser:
+        upload = browser.post(lark + "/upload", files={"file": ("original.dat", body)}).json()
+        original = upload["quarantine"][0]["file"]
+
+    saved = Assurance(tmp_path)
+    finding_id = saved.snapshots[slug].findings[0].id
+    attached = original.rsplit("/", 1)[0] + "/attached.dat"
+    saved.append({**saved.loaded(slug)[original], "path": attached})
+    saved.append({"type": "attachment", "client": slug, "path": attached, "finding_id": finding_id})
+
+    with TestClient(create_app(tmp_path)) as browser:
+        history = browser.get(lark + "/decisions").json()
+        event, = [e for e in history if e["type"] == "attachment"]
+        assert event["path"] == attached
+        assert browser.get(lark + "/source", params={"file": event["path"]}).content == body
+        assert browser.get("/api/clients/hughes/source", params={"file": attached}).status_code == 404
+        quarantined = browser.get(lark).json()["quarantine"]
+        assert [q["file"] for q in quarantined if q["file"].startswith("upload/")] == [original]
+
+
 def test_demo_flow_impact_history_and_untrusted_evidence(tmp_path):
     app = create_app(tmp_path)
     lark = "/api/clients/larkhall"
