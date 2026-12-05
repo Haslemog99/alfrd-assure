@@ -8,6 +8,10 @@ const money = (value) => value == null ? "Not established" : pounds.format(Numbe
 const endpoint = (client) => "/api/clients/" + encodeURIComponent(client);
 let selected = "larkhall";
 let clientSelection = 0;
+let drawerOpener;
+let activeControl;
+let fieldSequence = 0;
+const clientNames = new Map();
 
 function el(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -21,11 +25,41 @@ function button(label, handler, cls = "button") {
   node.addEventListener("click", () => run(handler, node));
   return node;
 }
+function traceButton(label, client, id, cls, location) {
+  const node = button(label, () => inspect(client, id), cls);
+  node.dataset.focusKey = location + "/" + client + "/" + id;
+  return node;
+}
+function replacementFor(control, scope = document) {
+  return [...scope.querySelectorAll("button")].find((candidate) => control?.dataset.focusKey
+    ? candidate.dataset.focusKey === control.dataset.focusKey
+    : candidate.textContent === control?.textContent);
+}
 async function run(handler, control) {
-  if (control) control.disabled = true;
+  clearNotice();
+  activeControl = control;
+  if (control) { control.disabled = true; control.setAttribute("aria-busy", "true"); }
   try { await handler(); }
-  catch (error) { $("notice").textContent = error.message; }
-  finally { if (control) control.disabled = false; }
+  catch (error) { announce(error.message === "Failed to fetch" ? "Connection lost. Check your connection and try again." : error.message, true); }
+  finally {
+    if (control) { control.disabled = control.dataset.disabled === "true"; control.removeAttribute("aria-busy"); }
+    if (control && !control.isConnected && !drawer.open) {
+      restoreFocus(replacementFor(control, $("client-detail")));
+    }
+  }
+}
+function restoreFocus(control) {
+  if (!control) return;
+  for (let parent = control.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === "DETAILS") parent.open = true;
+  }
+  control.focus();
+}
+function clearNotice() { for (const id of ["notice", "drawer-notice"]) $(id).replaceChildren(); }
+function announce(message, error = false) {
+  const target = $(drawer.open ? "drawer-notice" : "notice");
+  target.setAttribute("role", error ? "alert" : "status");
+  target.replaceChildren(el("span", message), button("Dismiss", () => target.replaceChildren(), "link"));
 }
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -48,20 +82,65 @@ function draftQuestion(question) {
   return paragraph;
 }
 function details(label, ...children) {
+  if (!children.length) return el("p", label + ": none recorded.", "empty");
   const node = el("details");
   node.append(el("summary", label), ...children);
   return node;
 }
-const json = (value) => el("pre", JSON.stringify(value, null, 2));
+const json = (value) => Array.isArray(value) && !value.length ? el("p", "None recorded.", "empty") : el("pre", JSON.stringify(value, null, 2));
+function collection(label, items, render, searchText = (item) => JSON.stringify(item)) {
+  if (!items.length) return el("p", "No " + label.toLowerCase() + " recorded.", "empty");
+  const list = el("div", "", "stack");
+  // The collection is populated lazily, rather than mounting thousands of disclosures.
+  const shell = el("details");
+  shell.append(el("summary", label + " (" + items.length + ")"));
+  const search = el("input");
+  search.type = "search"; search.placeholder = "Search " + label.toLowerCase();
+  search.setAttribute("aria-label", search.placeholder);
+  const count = el("p", "", "muted"); count.setAttribute("role", "status");
+  const controls = el("div", "", "actions");
+  let page = 0;
+  const previous = button("Previous", () => { page--; update(); }, "button quiet");
+  const next = button("Next", () => { page++; update(); }, "button quiet");
+  const reset = button("Clear search", () => { search.value = ""; page = 0; update(); search.focus(); }, "button quiet");
+  controls.append(previous, next, reset);
+  function update() {
+    const query = search.value.trim().toLowerCase();
+    const filtered = items.filter((item) => searchText(item).toLowerCase().includes(query));
+    const start = page * 25;
+    list.replaceChildren(...filtered.slice(start, start + 25).map(render));
+    if (!filtered.length) list.append(el("p", "No matching " + label.toLowerCase() + ". Clear the search to see all records.", "empty"));
+    count.textContent = filtered.length ? "Showing " + (start + 1) + "–" + Math.min(start + 25, filtered.length) + " of " + filtered.length : "0 matches";
+    previous.disabled = page === 0; next.disabled = start + 25 >= filtered.length; reset.hidden = !query;
+    previous.dataset.disabled = String(previous.disabled); next.dataset.disabled = String(next.disabled);
+  }
+  search.addEventListener("input", () => { page = 0; update(); });
+  shell.append(search, count, list, controls);
+  shell.addEventListener("toggle", () => { if (shell.open && !list.childElementCount) update(); });
+  return shell;
+}
 function openDrawer(title, ...nodes) {
   $("drawer-title").textContent = title;
   content.replaceChildren(...nodes);
-  if (!drawer.open) drawer.showModal();
+  if (!drawer.open) { drawerOpener = activeControl || document.activeElement; drawer.showModal(); }
+  $("drawer-title").focus({preventScroll:true});
   drawer.scrollTop = 0;
 }
 
 async function dashboard() {
-  const data = await request("/api/dashboard");
+  for (const id of ["metrics", "queue-list"]) $(id).setAttribute("aria-busy", "true");
+  let data;
+  try { data = await request("/api/dashboard"); }
+  catch (error) {
+    const retry = () => dashboard();
+    $("metrics").replaceChildren(el("p", "Practice overview could not be loaded. Check your connection.", "empty"), button("Retry overview", retry));
+    $("client-list").replaceChildren();
+    const cell = el("td", "Client portfolio unavailable until the overview reconnects."); cell.colSpan = 5;
+    const row = el("tr"); row.append(cell); $("client-list").append(row);
+    $("queue-list").replaceChildren(el("p", "Work queue unavailable. Retry the overview to reconnect.", "empty"));
+    throw error;
+  } finally { for (const id of ["metrics", "queue-list"]) $(id).removeAttribute("aria-busy"); }
+  for (const c of data.clients) clientNames.set(c.client, c.name);
   const metrics = [
     ["Clients monitored", data.clients.length],
     ["Open findings", data.queue.length],
@@ -77,16 +156,22 @@ async function dashboard() {
     const tr = el("tr");
     const name = el("td");
     name.append(button(c.name, () => select(c.client, true), "link"));
+    name.querySelector("button").setAttribute("aria-current", String(c.client === selected));
     const status = el("td");
     status.append(badge(c.filing_status));
     tr.append(name, status, el("td", c.open_count), el("td", filingDeadline(c)), el("td", c.workflow));
+    [...tr.children].forEach((cell, index) => cell.dataset.label = ["Client", "Filing status", "Open findings", "Filing deadline", "Coverage"][index]);
+    tr.classList.toggle("selected-client", c.client === selected);
     return tr;
   }));
+  if (!data.clients.length) {
+    const row = el("tr"); const cell = el("td", "No clients are available yet.", "empty"); cell.colSpan = 5; row.append(cell); $("client-list").append(row);
+  }
   $("queue-list").replaceChildren(...data.queue.map((q) => {
     const card = el("article", "", "card");
     const top = el("div");
     top.append(el("b", "#" + q.rank, "rank"), badge(q.finding.outcome));
-    card.append(top, button(q.finding.label, () => inspect(q.client, q.finding.id), "link"),
+    card.append(top, traceButton(q.finding.label, q.client, q.finding.id, "link", "queue"),
       button(q.name, () => select(q.client, true), "link"),
       el("small", (q.period?.id || "No accounting period established") + " · " + q.finding.policy),
       el("p", q.reason, "muted"), el("p", q.finding.explanation),
@@ -94,33 +179,47 @@ async function dashboard() {
     if (q.finding.question) card.append(draftQuestion(q.finding.question));
     return card;
   }));
+  if (!data.queue.length) $("queue-list").append(el("p", "No open findings in the work queue. Review each client's coverage before filing.", "empty"));
 }
 
 async function select(client, scroll = false) {
   selected = client;
   const generation = ++clientSelection;
-  const data = await request(endpoint(client));
-  if (generation !== clientSelection) return;
   const target = $("client-detail");
   target.hidden = false;
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(el("p", "Loading " + (clientNames.get(client) || "client case") + "…", "empty"));
+  let data;
+  try { data = await request(endpoint(client)); }
+  catch (error) {
+    if (generation !== clientSelection) return;
+    target.replaceChildren(el("p", "This client case could not be loaded. Check your connection and retry.", "empty"), button("Retry client case", () => select(client, scroll)));
+    throw error;
+  } finally { if (generation === clientSelection) target.removeAttribute("aria-busy"); }
+  if (generation !== clientSelection) return;
+  clientNames.set(client, data.name);
+  for (const row of $("client-list").querySelectorAll("tr")) {
+    const control = row.querySelector("button");
+    if (control) { const current = control.textContent === data.name; control.setAttribute("aria-current", String(current)); row.classList.toggle("selected-client", current); }
+  }
   const heading = el("div", "", "heading");
   const title = el("div");
   title.append(el("p", "Client case" + (data.period ? " · " + data.period.id : ""), "caps"), el("h2", data.name));
   heading.append(title, badge(data.filing_status));
   const panels = el("div", "", "figures");
   for (const f of data.figures.filter((f) => !f.scope.startsWith("Settlement"))) {
-    const card = button(f.label, () => inspect(client, f.id), "figure");
+    const card = traceButton(f.label, client, f.id, "figure", "figure");
     card.append(el("strong", money(f.amount)), el("small", f.scope));
     panels.append(card);
   }
   const payouts = el("div", "", "stack");
   for (const f of data.figures.filter((f) => f.scope.startsWith("Settlement"))) {
-    payouts.append(button(f.scope + " · " + money(f.amount), () => inspect(client, f.id), "link"));
+    payouts.append(traceButton(f.scope + " · " + money(f.amount), client, f.id, "link", "settlement"));
   }
   const findings = el("div", "", "stack");
   for (const f of data.findings.sort((a, b) => sortOutcome(a.outcome) - sortOutcome(b.outcome))) {
     const line = el("div", "", "actions");
-    line.append(badge(f.outcome), button(f.label, () => inspect(client, f.id), "link"));
+    line.append(badge(f.outcome), traceButton(f.label, client, f.id, "link", "finding"));
     findings.append(line);
   }
   const actions = el("div", "", "actions");
@@ -131,15 +230,20 @@ async function select(client, scroll = false) {
   if (!thisWeekLoaded) {
     actions.append(button("Ingest This Week", () => addEvidence(client, "/fixture/this-week", {method:"POST"}), "button quiet"));
   }
-  const upload = el("input"); upload.type = "file"; upload.setAttribute("aria-label", "Evidence file");
-  actions.append(upload, button("Upload evidence", async () => {
-    if (!upload.files.length) throw new Error("Choose an evidence file first");
+  const upload = el("input"); upload.type = "file"; upload.id = "evidence-file"; upload.setAttribute("aria-describedby", "upload-help");
+  const uploadLabel = el("label", "Evidence file"); uploadLabel.htmlFor = upload.id;
+  const uploadGroup = el("div", "", "upload-field");
+  const uploadHelp = el("small", "1 byte–5 MiB. Unreadable formats are quarantined; sources are not authenticated."); uploadHelp.id = "upload-help";
+  uploadGroup.append(uploadLabel, upload, uploadHelp);
+  actions.append(uploadGroup, button("Upload evidence", async () => {
+    if (!upload.files.length) { upload.focus(); throw new Error("Choose an evidence file first"); }
+    if (!upload.files[0].size || upload.files[0].size > 5 * 1024 * 1024) { upload.focus(); throw new Error("Upload must be between 1 byte and 5 MiB"); }
     const body = new FormData(); body.append("file", upload.files[0]);
     await addEvidence(client, "/upload", {method:"POST", body});
   }, "button quiet"), button("Reassess", async () => {
     await request(endpoint(client) + "/reassess", {method:"POST"});
     await refresh(client);
-    $("notice").textContent = "Reassessment complete. Evidence still controls filing.";
+    announce("Reassessment complete. Evidence still controls filing.");
   }, "button quiet"), button("Decision history", () => history(client), "button quiet"));
   const coverage = data.workflow === "Partial filing"
     ? "Partial filing only. Stripe and recorded market VAT are in scope; this is not a complete VAT return."
@@ -164,9 +268,13 @@ async function select(client, scroll = false) {
     if (thisWeekLoaded) actions.before(el("p", "This Week evidence ingested. Review what changed before chasing the client.", "muted"));
   }
   if (payouts.childElementCount) target.append(details("Scheduled Stripe settlements (" + payouts.childElementCount + ")", payouts));
-  const findingList = details("Assurance findings (" + data.findings.length + ")", findings);
-  findingList.open = data.workflow !== "Partial filing";
-  target.append(findingList);
+  if (data.findings.length) {
+    const findingList = details("Assurance findings (" + data.findings.length + ")", findings);
+    findingList.open = data.workflow !== "Partial filing";
+    target.append(findingList);
+  } else {
+    target.append(el("p", "No assurance findings recorded. Check this client's coverage before filing.", "empty"));
+  }
   if (data.quarantine.length) target.append(details("Quarantine (" + data.quarantine_count + ")", json(data.quarantine)));
   if (data.impact) target.append(button("View last impact analysis", () => impactView(data.impact), "button quiet"));
   if (scroll) target.scrollIntoView({behavior:"smooth"});
@@ -176,7 +284,14 @@ function sortOutcome(value) { return {CONTRADICTED:0, ASK:1, SUPPORTED:2}[value]
 async function refresh(client) { await Promise.all([dashboard(), selected === client ? select(client) : Promise.resolve()]); }
 
 async function inspect(client, id) {
-  const data = await request(endpoint(client) + "/trace/" + encodeURIComponent(id));
+  let data;
+  try { data = await request(endpoint(client) + "/trace/" + encodeURIComponent(id)); }
+  catch (error) {
+    openDrawer((clientNames.get(client) || client) + " · Evidence unavailable",
+      el("p", "The evidence trace could not be loaded. Check your connection and retry.", "empty"),
+      button("Retry evidence trace", () => inspect(client, id)));
+    throw error;
+  }
   const cards = data.findings.map((f) => {
     const card = el("article", "", "card");
     card.append(badge(f.outcome), el("h3", f.label), el("small", f.policy + " v" + f.version + " · " + f.severity),
@@ -184,63 +299,87 @@ async function inspect(client, id) {
       details("Facts and expected values", json({observed:f.facts, expected:f.expected})));
     if (f.question) card.append(draftQuestion(f.question));
     const note = el("textarea");
+    note.id = "rationale-" + ++fieldSequence;
+    note.maxLength = 1000;
     note.placeholder = "Record your rationale; it cannot override the engine";
     note.setAttribute("aria-label", "Disposition rationale");
+    const noteLabel = el("label", "Disposition rationale (required)"); noteLabel.htmlFor = note.id;
+    const help = el("small", "Maximum 1,000 characters. A human disposition cannot override unresolved evidence."); help.id = note.id + "-help";
+    const validation = el("p", "", "field-error"); validation.id = note.id + "-error"; validation.setAttribute("role", "alert");
+    note.setAttribute("aria-describedby", help.id + " " + validation.id);
+    note.addEventListener("input", () => { note.removeAttribute("aria-invalid"); validation.textContent = ""; });
     const action = (kind) => async () => {
-      if (!note.value.trim()) { note.focus(); throw new Error("Enter a disposition rationale first"); }
+      if (!note.value.trim()) { note.setAttribute("aria-invalid", "true"); validation.textContent = "Enter a disposition rationale first."; note.focus(); return; }
       await request(endpoint(client) + "/findings/" + encodeURIComponent(f.id) + "/disposition",
         {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action:kind, note:note.value})});
       await refresh(client);
       await inspect(client, id);
-      $("notice").textContent = "Disposition and reassessment appended to the decision history.";
+      announce("Disposition and reassessment appended to the decision history. Evidence still controls filing.");
     };
     const actions = el("div", "", "actions");
     actions.append(button("Record resolution attempt", action("record_resolution"), "button quiet"),
       button("Reject proposal", action("reject"), "button quiet"));
-    card.append(details("Record human disposition", note, actions));
+    card.append(details("Record human disposition", noteLabel, note, help, validation, actions));
     return card;
   });
-  const sources = data.records.map((r) => details(r.source.file + " · " + r.source.locator,
+  const sources = collection("Original sources", data.records, (r) => details(r.source.file + " · " + r.source.locator,
     el("small", r.source.origin + (r.source.limitation ? " · " + r.source.limitation : "")),
     json({original_reference:r.source.original_reference, normalized:r.values, original:r.original})));
-  const config = data.configuration_refs.map((ref) => el("li", ref));
-  const graph = data.relationships.map((r) => el("li", (r.from_label || r.from) + " → " + r.relationship + " → " + (r.to_label || r.to)));
+  const config = collection("Configuration evidence", data.configuration_refs, (ref) => el("p", ref));
+  const graph = collection("Graph relationships", data.relationships, (r) => el("p", (r.from_label || r.from) + " → " + r.relationship + " → " + (r.to_label || r.to)));
   const intro = data.figure
     ? el("p", money(data.figure.amount) + " · " + data.figure.derivation)
     : el("p", "The original source data and deterministic policy facts behind this decision.");
-  openDrawer(data.figure?.label || data.findings[0].label, intro, ...cards,
-    details("Original sources (" + sources.length + ")", ...sources),
-    details("Configuration evidence (" + config.length + ")", ...config),
-    details("Graph relationships (" + graph.length + ")", ...graph));
+  const traceLabel = data.figure?.label || data.findings[0]?.label || "Evidence trace";
+  openDrawer((clientNames.get(client) || client) + " · " + traceLabel + (data.figure?.scope?.startsWith("Settlement") ? " · " + data.figure.scope : ""), intro, ...cards, sources, config, graph);
 }
 
 async function addEvidence(client, suffix, options) {
   const impact = await request(endpoint(client) + suffix, options);
   await refresh(client);
-  impactView(impact);
+  impactView(impact, client);
 }
-function impactView(impact) {
+function impactView(impact, client = selected) {
+  const figureSearch = (f) => JSON.stringify(f) + " " + money(f.previous) + " " + money(f.current);
   const showFigure = (f) => details(f.label + " · " + money(f.previous) + " → " + money(f.current),
     el("p", f.reason), json({prior:f.previous_evidence, current:f.new_evidence}));
   const showFinding = (f) => details(f.label + " · " + (f.previous || "New") + " → " + (f.current || "Withdrawn"),
     el("p", f.reason), json({opened:f.opened, resolved:f.resolved, prior:f.previous_evidence, current:f.new_evidence}));
   const status = el("div", "", "actions");
   status.append(badge(impact.previous_status), el("span", "→"), badge(impact.current_status));
-  openDrawer("Evidence impact", status,
+  openDrawer((clientNames.get(client) || client) + " · Evidence impact", status,
     el("p", impact.new_records + " new records · " + (impact.source_files.join(", ") || "No new readable source files")),
-    el("h3", "Figures changed (" + impact.changed.length + ")"), ...impact.changed.map(showFigure),
-    details("Figures unchanged (" + impact.unchanged.length + ")", ...impact.unchanged.map(showFigure)),
-    el("h3", "Decision changes (" + impact.findings.length + ")"), ...impact.findings.map(showFinding),
+    ...(!impact.new_records ? [el("p", "No new financial records were added. Duplicate or unreadable evidence does not change figures on its own.", "empty")] : []),
+    collection("Figures changed", impact.changed, showFigure, figureSearch),
+    collection("Figures unchanged", impact.unchanged, showFigure, figureSearch),
+    collection("Decision changes", impact.findings, showFinding),
     details("Affected graph dependencies", json(impact.direct_dependencies)),
     details("New quarantine entries", json(impact.quarantine)));
 }
 async function history(client) {
   const data = await request(endpoint(client) + "/decisions");
-  const events = [...data].reverse().map((e) => details(e.actor + " · " + (e.status || e.outcome) + " · " + e.finding.label,
+  const events = collection("Decision events", [...data].reverse(), (e) => details(e.actor + " · " + (e.status || e.outcome) + " · " + e.finding.label,
     el("small", e.timestamp + " · " + e.decision_id + (e.previous ? " · supersedes " + e.previous : "")),
     ...(e.note ? [el("p", e.action ? e.action + " · " + e.note : e.note)] : []), json(e.finding)));
-  openDrawer("Decision history", el("p", data.length + " append-only decision events"), ...events);
+  openDrawer((clientNames.get(client) || client) + " · Decision history", el("p", data.length + " append-only decision events"), events);
 }
 
 $("close-drawer").addEventListener("click", () => drawer.close());
+drawer.addEventListener("close", () => {
+  $("drawer-notice").replaceChildren();
+  if (drawerOpener?.isConnected) restoreFocus(drawerOpener);
+  else {
+    const replacement = replacementFor(drawerOpener, document.querySelector("main"));
+    restoreFocus(replacement || $("client-detail"));
+  }
+});
+$("client-detail").tabIndex = -1;
+function updateNavigation() {
+  for (const link of document.querySelectorAll("nav a")) {
+    if (link.hash === (location.hash || "#overview")) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
+  }
+}
+window.addEventListener("hashchange", updateNavigation);
+updateNavigation();
 run(() => Promise.all([dashboard(), select(selected)]));
