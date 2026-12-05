@@ -244,3 +244,12 @@ def test_rejected_upload_can_be_resent_with_the_right_extension(api):
     impact = upload(api, "statement.csv", data)
     assert impact["new_records"] > 0
     assert not impact["duplicates"]
+
+
+def test_till_upload_with_duplicate_headers_keeps_market_vat_open(api):
+    before = findings(api)["VAT_CATEGORY:market"]
+    data = (b"Date,Category,Item,Net Sales,Net Sales,Transaction ID,Payment ID,Event Type\n"
+            b"2026-11-02,Hot Drinks,Latte,3.50,350,t1,p1,Payment\n")
+    impact = upload(api, "till.csv", data)
+    assert impact["quarantine"][0]["kind"] == "till"
+    assert before["outcome"] == "SUPPORTED" and findings(api)["VAT_CATEGORY:market"]["outcome"] == "ASK"

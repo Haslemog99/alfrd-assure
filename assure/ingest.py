@@ -216,8 +216,6 @@ class Reader:
     def csv_rows(self) -> Iterator[Record]:
         data = csv.DictReader(StringIO(self.data.decode("utf-8-sig"), newline=""), strict=True)
         columns = {normalized(x): x for x in data.fieldnames or ()}
-        if len(columns) != len(data.fieldnames or ()):
-            raise ValueError("Duplicate column headers make amounts ambiguous")
 
         def pick(*aliases: str) -> str | None:
             return next((columns[x] for x in aliases if x in columns), None)
@@ -235,6 +233,8 @@ class Reader:
         else:
             raise ValueError("CSV header does not match a supported financial schema")
         self.csv_schema = schema
+        if len(columns) != len(data.fieldnames or ()):
+            raise ValueError("Duplicate column headers make amounts ambiguous")
         for row in data:
             locator = f"row {data.line_num}"
             record_date = None
