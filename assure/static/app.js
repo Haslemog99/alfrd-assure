@@ -35,9 +35,16 @@ async function run(handler, control) {
   finally {
     if (control) { control.disabled = control.dataset.disabled === "true"; control.removeAttribute("aria-busy"); }
     if (control && !control.isConnected && !drawer.open) {
-      [...$("client-detail").querySelectorAll("button")].find((b) => b.textContent === label)?.focus({preventScroll:true});
+      restoreFocus([...$("client-detail").querySelectorAll("button")].find((b) => b.textContent === label));
     }
   }
+}
+function restoreFocus(control) {
+  if (!control) return;
+  for (let parent = control.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === "DETAILS") parent.open = true;
+  }
+  control.focus();
 }
 function clearNotice() { for (const id of ["notice", "drawer-notice"]) $(id).replaceChildren(); }
 function announce(message, error = false) {
@@ -350,10 +357,10 @@ async function history(client) {
 $("close-drawer").addEventListener("click", () => drawer.close());
 drawer.addEventListener("close", () => {
   $("drawer-notice").replaceChildren();
-  if (drawerOpener?.isConnected) drawerOpener.focus({preventScroll:true});
+  if (drawerOpener?.isConnected) restoreFocus(drawerOpener);
   else {
     const replacement = [...document.querySelectorAll("main button")].find((b) => b.textContent === drawerOpener?.textContent);
-    (replacement || $("client-detail")).focus({preventScroll:true});
+    restoreFocus(replacement || $("client-detail"));
   }
 });
 $("client-detail").tabIndex = -1;
