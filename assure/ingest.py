@@ -1,0 +1,255 @@
+from collections.abc import Iterator
+import csv
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from email import policy
+from email.parser import BytesParser
+from hashlib import sha256
+from io import BytesIO, StringIO
+import json
+from pathlib import Path, PurePosixPath
+import re
+from zipfile import ZipFile
+
+from pypdf import PdfReader
+
+from .models import Client, Period, Quarantine, Record, Source, digest
+
+
+PACK = Path(__file__).resolve().parents[1] / "data/keane-keith-pack-full.zip"
+PACK_EVIDENCE = "challenge pack"
+WORKFLOWS = {
+    "larkhall": ("stripe", "market_vat"),
+}
+POLICIES = {
+    "stripe": ("PAYOUT_NET_MISMATCH", "PERIOD_BOUNDARY", "EVIDENCE_CONFLICT"),
+    "market_vat": ("VAT_CATEGORY",),
+}
+COMMON_POLICIES = (
+    "DUPLICATE_ITEM", "UNREFERENCED_TRANSFER", "UNTRUSTED_INSTRUCTIONS",
+    "FX_RATE_SOURCE", "SENDER_MISMATCH", "FILING_COVERAGE",
+)
+
+
+def iso(value: str) -> date:
+    return date.fromisoformat(value[:10]) if re.match(r"\d{4}-", value) else datetime.strptime(value, "%d/%m/%Y").date()
+
+
+def money(value: str) -> Decimal:
+    amount = Decimal(value.replace("£", "").replace(",", "").strip())
+    if not amount.is_finite():
+        raise ValueError("Non-finite amount")
+    if amount and not -18 <= amount.adjusted() < 18:
+        raise ValueError("Amount outside supported accounting range")
+    return amount
+
+
+def normalized(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def bank_account(sort_code: str, number: str) -> str | None:
+    return f"{sort_code}/{number}" if sort_code and number else None
+
+
+def client_configs(zip_file: ZipFile) -> dict[str, Client]:
+    clients = {}
+    names = set(zip_file.namelist())
+    for path in sorted(names):
+        if not re.fullmatch(r"clients/[^/]+/PROFILE\.md", path):
+            continue
+        slug = path.split("/")[1]
+        profile = zip_file.read(path).decode("utf-8")
+        title = profile.splitlines()[0].removeprefix("# ").removeprefix("Client Profile: ")
+        vat_line = next((line for line in profile.splitlines() if re.search(r"\*\*VAT (registration|status)", line, re.I)), "")
+        registered = True if re.search(r"GB\d{9}\b", vat_line) else False if "not " in vat_line.casefold() else None
+        scheme = re.search(r"Standard VAT accounting \(invoice basis\)", profile, re.I)
+        account = re.search(r"sort code `(\d{2}-\d{2}-\d{2})`, account `(\d+)`", profile, re.I)
+        periods = []
+        for regime, source in (("VAT", f"firm/hmrc-api/vat-obligations-{slug}.json"),
+                               ("MTD IT", f"firm/hmrc-api/mtd-it-obligations-{slug}.json")):
+            if source not in names:
+                continue
+            for i, item in enumerate(json.loads(zip_file.read(source))["obligations"], 1):
+                if regime == "VAT":
+                    periods.append(Period(id=item["periodKey"], start=item["start"], end=item["end"],
+                                          deadline=item["due"], regime=regime, evidence=f"{source}#{i}"))
+                else:
+                    for j, detail in enumerate(item["obligationDetails"], 1):
+                        periods.append(Period(id=f"MTD-{detail['periodEndDate']}", start=detail["periodStartDate"],
+                                              end=detail["periodEndDate"], deadline=detail["dueDate"],
+                                              regime=regime, evidence=f"{source}#{i}.{j}"))
+        workflows = WORKFLOWS.get(slug, ())
+        clients[slug] = Client(id=slug, name=title, profile=path, periods=tuple(periods), vat_registered=registered,
+                               vat_scheme=scheme.group() if scheme else None,
+                               sort_code=account[1] if account else None, account_number=account[2] if account else None,
+                               currency="GBP" if account else None, workflows=workflows,
+                               policies=COMMON_POLICIES + tuple(p for w in workflows for p in POLICIES[w]))
+    return clients
+
+
+class Reader:
+    def __init__(self, client: Client, path: str, data: bytes, origin: str):
+        self.client = client
+        self.path = path
+        self.data = data
+        self.origin = origin
+        self.quarantine: list[Quarantine] = []
+        self.csv_schema: str | None = None
+
+    def record(self, locator: str, kind: str, original: dict, *, reference: str | None = None,
+               limitation: str | None = None, **fields) -> Record:
+        day = fields.get("date")
+        period = next((p.id for p in self.client.periods if p.includes(day)), None)
+        return Record(id=digest(self.client.id, self.path, locator, original)[:24], client=self.client.id,
+                      source=Source(file=self.path, locator=locator, original_reference=reference,
+                                    content_hash=digest(original), client=self.client.id,
+                                    origin=self.origin, limitation=limitation), kind=kind,
+                      accounting_period=period, original=original,
+                      extraction_status="limited" if limitation else "parsed", **fields)
+
+    def reject(self, reason: str, locator: str | None = None, record_date: date | None = None) -> None:
+        self.quarantine.append(Quarantine(file=self.path, locator=locator, reason=reason,
+                                          kind=self.csv_schema, record_date=record_date))
+
+    def rows(self) -> Iterator[Record]:
+        suffix = PurePosixPath(self.path).suffix.lower()
+        try:
+            if suffix == ".csv":
+                yield from self.csv_rows()
+            elif suffix == ".json":
+                yield from self.json_rows()
+            elif suffix == ".eml":
+                mail = BytesParser(policy=policy.default).parsebytes(self.data)
+                body = mail.get_body(preferencelist=("plain", "html"))
+                if body is None:
+                    raise ValueError("No readable message body")
+                reference = str(mail.get("Message-ID", "")) or None
+                yield self.record("message", "communication",
+                                  {"headers": dict(mail.items()), "text": body.get_content(),
+                                   "attachments": [a.get_filename() for a in mail.iter_attachments()]},
+                                  reference=reference, description=str(mail.get("Subject", "")),
+                                  limitation="Unverified email; attachments not interpreted")
+            elif suffix == ".pdf":
+                pdf = PdfReader(BytesIO(self.data))
+                for i, page in enumerate(pdf.pages, 1):
+                    try:
+                        text = page.extract_text()
+                        if not text.strip():
+                            raise ValueError("No extractable text; OCR is not enabled")
+                        yield self.record(f"page {i}", "document", {"text": text},
+                                          limitation="Text only; amounts not automatically certified")
+                    except Exception as exc:
+                        self.reject(str(exc), f"page {i}")
+            elif suffix in (".txt", ".md"):
+                yield self.record("text", "communication" if suffix == ".txt" else "document",
+                                  {"text": self.data.decode("utf-8-sig")},
+                                  limitation="Text only; statements are not verified")
+            else:
+                self.reject(f"Unsupported file format: {suffix or 'none'}")
+        except (ValueError, KeyError, TypeError, InvalidOperation, csv.Error, OSError, LookupError) as exc:
+            self.reject(str(exc))
+        except Exception as exc:
+            if suffix != ".pdf":
+                raise
+            self.reject(f"PDF extraction failed: {exc}")
+
+    def csv_rows(self) -> Iterator[Record]:
+        data = csv.DictReader(StringIO(self.data.decode("utf-8-sig"), newline=""), strict=True)
+        columns = {normalized(x): x for x in data.fieldnames or ()}
+
+        def pick(*aliases: str) -> str | None:
+            return next((columns[x] for x in aliases if x in columns), None)
+
+        transaction_date = pick("transactiondate", "bookingdate", "date")
+        description = pick("transactiondescription", "description", "narrative")
+        debit = pick("debitamount", "debit", "moneyout")
+        credit = pick("creditamount", "credit", "moneyin")
+        if all((transaction_date, description, debit, credit)):
+            schema = "bank"
+        elif {"balancetransactionid", "created", "gross", "fee", "net", "currency", "reportingcategory"} <= columns.keys():
+            schema = "stripe_payout" if "automaticpayoutid" in columns else "stripe_activity"
+        elif {"date", "category", "item", "netsales", "transactionid", "paymentid", "eventtype"} <= columns.keys():
+            schema = "till"
+        else:
+            raise ValueError("CSV header does not match a supported financial schema")
+        self.csv_schema = schema
+        for row in data:
+            locator = f"row {data.line_num}"
+            record_date = None
+            try:
+                if None in row or any(v is None for v in row.values()):
+                    raise ValueError("Row length does not match header")
+                r = {key: row[name] for key, name in columns.items()}
+                if schema == "bank":
+                    if bool(row[credit].strip()) == bool(row[debit].strip()):
+                        raise ValueError("Expected exactly one credit or debit")
+                    amount = money(row[credit]) if row[credit].strip() else -money(row[debit])
+                    currency = r.get("currency", "GBP").upper()
+                    yield self.record(locator, schema, row, date=iso(row[transaction_date]), amount=amount,
+                                      currency=currency, amount_gbp=amount if currency == "GBP" else None,
+                                      description=row[description],
+                                      values={"account": bank_account(r.get("sortcode", ""), r.get("accountnumber", "")),
+                                              "type": r.get("transactiontype"), "balance": r.get("balance")})
+                elif schema.startswith("stripe"):
+                    amount = money(r["gross"])
+                    currency = r["currency"].upper()
+                    reference = r["balancetransactionid"]
+                    values = {"fee": str(money(r["fee"])), "net": str(money(r["net"])),
+                              "category": r["reportingcategory"].strip().lower(),
+                              "available": iso(r["availableon"]).isoformat() if r.get("availableon") else None}
+                    if schema == "stripe_payout":
+                        if not r["automaticpayoutid"].strip():
+                            raise ValueError("Missing payout identifier")
+                        values.update(payout=r["automaticpayoutid"], payout_date=iso(r["automaticpayouteffectiveat"]).isoformat())
+                    if not reference.strip() or not currency.strip():
+                        raise ValueError("Missing Stripe transaction identifier or currency")
+                    yield self.record(locator, schema, row, reference=reference, date=iso(r["created"]),
+                                      description=r.get("description", ""), counterparty="Stripe",
+                                      amount=amount, currency=currency, amount_gbp=amount if currency == "GBP" else None,
+                                      values=values)
+                else:
+                    record_date = iso(r["date"])
+                    amount = money(r["netsales"])
+                    yield self.record(locator, schema, row, reference=r["transactionid"], date=record_date,
+                                      amount=amount, currency="GBP", amount_gbp=amount, description=r["item"],
+                                      values={"category": r["category"], "event": r["eventtype"],
+                                              "payment": r["paymentid"], "sku": r.get("sku"),
+                                              "line_id": r.get("lineitemid") or r.get("itemizationid")})
+            except (ValueError, KeyError, InvalidOperation) as exc:
+                self.reject(str(exc), locator, record_date)
+
+    def json_rows(self) -> Iterator[Record]:
+        value = json.loads(self.data)
+        rows = value.get("Data", {}).get("Transaction") if isinstance(value, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("JSON does not contain an Open Banking transaction list")
+        for i, row in enumerate(rows, 1):
+            locator = f"Data.Transaction[{i - 1}]"
+            try:
+                direction = row["CreditDebitIndicator"]
+                if direction not in {"Credit", "Debit"} or row.get("Status") != "Booked":
+                    raise ValueError("Direction missing or transaction not booked")
+                amount = money(row["Amount"]["Amount"]) * (1 if direction == "Credit" else -1)
+                currency = row["Amount"]["Currency"].upper()
+                yield self.record(locator, "bank", row, reference=row["TransactionId"], date=iso(row["BookingDateTime"]),
+                                  description=row.get("TransactionInformation", ""), amount=amount, currency=currency,
+                                  amount_gbp=amount if currency == "GBP" else None,
+                                  values={"account": row["AccountId"],
+                                          "type": row.get("ProprietaryBankTransactionCode", {}).get("Code")})
+            except (ValueError, KeyError, InvalidOperation, TypeError) as exc:
+                self.reject(str(exc), locator)
+
+
+def load_sources(pack: Path, client: Client, prefix: str, exclude: set[str] | None = None):
+    records, quarantine = [], []
+    with ZipFile(pack) as archive:
+        for path in sorted(archive.namelist()):
+            if not path.startswith(prefix) or path.endswith("/") or path in (exclude or ()):
+                continue
+            if "/tom-working-papers/" in path:
+                continue
+            reader = Reader(client, path, archive.read(path), PACK_EVIDENCE)
+            records.extend(reader.rows())
+            quarantine.extend(reader.quarantine)
+    return records, quarantine

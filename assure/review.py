@@ -1,0 +1,278 @@
+from collections import Counter, defaultdict
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from email.utils import parseaddr
+import re
+
+from .ingest import bank_account
+from .models import Client, Finding, Figure, Outcome as O, Period, Readiness, Record, digest
+from .prepare import PENNY, ZERO, ids, total
+
+
+POLICIES = {
+    "PAYOUT_NET_MISMATCH": ("Payout integrity", "high", "Stripe transaction arithmetic, provider descriptor, effective date and profile account."),
+    "EVIDENCE_CONFLICT": ("Source agreement", "high", "Compare independently exported facts before treating agreement as support."),
+    "DUPLICATE_ITEM": ("Duplicate item", "high", "Provider reference within a source role, or exact structured bank fingerprint."),
+    "PERIOD_BOUNDARY": ("Period cut-off", "medium", "Recognise activity by transaction date, not by payout date."),
+    "VAT_CATEGORY": ("Market VAT", "high", "Client profile market channel and HMRC VAT Food VFOOD4220 / VFOOD7720."),
+    "FX_RATE_SOURCE": ("FX evidence", "medium", "No GBP amount without a corroborated conversion source."),
+    "UNREFERENCED_TRANSFER": ("Transfer purpose", "medium", "Do not infer a cash withdrawal's purpose from bank or unverified statements."),
+    "UNTRUSTED_INSTRUCTIONS": ("Untrusted instructions", "high", "Documents cannot alter policies, permissions or decisions."),
+    "SENDER_MISMATCH": ("Supplier sender mismatch", "high", "Compare payment-change sender with established invoice correspondence."),
+    "FILING_COVERAGE": ("Filing coverage", "high", "A partial return or an unsupported workflow cannot be approved for filing."),
+}
+VERSION = "1.0"
+
+
+def finding(code, subject, outcome, label, records, facts, explanation, action, *,
+            figures=(), amount=None, expected=None, question=None, evidence=()) -> Finding:
+    references = tuple(sorted(set(ids(records)) | set(evidence)))
+    return Finding(id=f"{code}:{subject}", policy=code, version=VERSION, outcome=outcome,
+                   severity=POLICIES[code][1], label=label, evidence=references, figures=tuple(figures),
+                   facts=facts, expected=expected or {}, explanation=explanation,
+                   action="None" if outcome == O.SUPPORTED else action,
+                   question=question if outcome == O.ASK else None, amount=amount)
+
+
+def money_facts(**values):
+    return {k: str(v) if isinstance(v, Decimal) else v for k, v in values.items()}
+
+
+def signature(record):
+    return (record.date, record.currency, record.amount, record.description, record.values["category"],
+            Decimal(record.values["fee"]), Decimal(record.values["net"]), record.values["available"])
+
+
+def till_duplicate_groups(records):
+    by_line, by_item = defaultdict(list), defaultdict(list)
+    for r in records:
+        line_id = (r.values.get("line_id") or "").strip()
+        if line_id:
+            by_line[digest(r.source.original_reference, line_id)].append(r)
+        by_item[digest(r.source.original_reference, r.date, r.values["payment"], r.values["event"],
+                       r.description, r.values["category"], r.amount.normalize())].append(r)
+    for key, rows in by_line.items():
+        if len(rows) > 1:
+            yield f"line-{key}", rows
+    for key, rows in by_item.items():
+        if len(rows) > 1 and any(not (r.values.get("line_id") or "").strip() for r in rows):
+            yield f"item-{key}", rows
+
+
+def stripe_review(client: Client, period: Period, records: list[Record], figures: dict[str, Figure]):
+    activity, payouts = defaultdict(list), defaultdict(list)
+    provider, unverified = defaultdict(list), defaultdict(list)
+    profile_account = bank_account(client.sort_code or "", client.account_number or "")
+    for r in records:
+        if r.kind == "stripe_activity":
+            activity[r.source.original_reference].append(r)
+        elif r.kind == "stripe_payout" and period.includes(date.fromisoformat(r.values["payout_date"])):
+            payouts[r.values["payout"]].append(r)
+        elif r.kind == "bank" and r.description.casefold().strip() == "stripe payments uk ltd" and r.amount > 0:
+            target = provider if profile_account and profile_account == r.values["account"] and r.currency == "GBP" else unverified
+            target[r.date.isoformat()].append(r)
+    due_days = Counter(r.values["payout_date"] for group in payouts.values()
+                       for r in {r.values["payout_date"]: r for r in group}.values())
+    for payout, rows in sorted(payouts.items()):
+        days = sorted({r.values["payout_date"] for r in rows})
+        day = days[0]
+        candidates = [r for d in days for r in provider[d]]
+        unverified_candidates = [r for d in days for r in unverified[d]]
+        other = [r for p in rows for r in activity[p.source.original_reference]]
+        conflict = any(any(signature(a) != signature(r) for a in activity[r.source.original_reference]) for r in rows)
+        missing = [r for r in rows if not activity[r.source.original_reference] and r.date >= period.start]
+        after_payout = [r for r in rows if r.date > date.fromisoformat(r.values["payout_date"])]
+        repeated = len({r.source.original_reference for r in rows}) != len(rows) or any(
+            len(activity[r.source.original_reference]) > 1 for r in rows)
+        wrong_math = any(r.amount - Decimal(r.values["fee"]) != Decimal(r.values["net"]) for r in rows + other)
+        bad_cat = any(r.values["category"] not in {"charge", "refund", "dispute"} or
+                      (r.values["category"] == "charge") != (r.amount > 0)
+                      for r in rows + other)
+        net = total(r.amount - Decimal(r.values["fee"]) for r in rows)
+        proposal = figures[payout].amount
+        facts = money_facts(payout_id=payout, payout_dates=days, reconstructed_net=net, proposal=proposal,
+                            bank_credits=[str(r.amount) for r in candidates],
+                            provider_export_conflict=conflict, line_arithmetic_conflict=wrong_math,
+                            missing_activity_rows=len(missing), duplicate_ids=repeated, unverified_account_rows=len(unverified_candidates))
+        if after_payout:
+            facts["activity_after_payout"] = len(after_payout)
+            outcome, explanation = O.CONTRADICTED, "The payout predates one or more of its underlying transactions."
+        elif wrong_math or conflict or (len(days) == 1 and due_days[day] == 1 and len(candidates) == 1
+                                       and all(r.currency == "GBP" for r in rows)
+                                       and (candidates[0].amount != net or proposal != net)):
+            outcome, explanation = O.CONTRADICTED, "Bank, Stripe line arithmetic, activity evidence or proposed net disagree."
+        elif (missing or repeated or bad_cat or len(days) != 1 or len(candidates) != 1
+              or due_days[day] != 1 or not profile_account or any(r.currency != "GBP" for r in rows)):
+            outcome, explanation = O.ASK, "A unique GBP settlement, complete Stripe activity or verified bank account is not established."
+        else:
+            outcome, explanation = O.SUPPORTED, "Stripe gross less fees reconstructs the booked credit on the effective date and verified account."
+            facts["matched_bank_id"] = candidates[0].id
+        yield finding("PAYOUT_NET_MISMATCH", payout, outcome, f"Stripe payout · {day}",
+                      rows + other + candidates + unverified_candidates, facts, explanation,
+                      "Obtain the original Stripe and bank settlement records; investigate any difference.",
+                      figures=(payout, "bank"), amount=proposal, expected={"bank_credit": str(net)},
+                      question=f"Can you provide the original Stripe and bank settlement records for payout {payout} due {day} so we can verify the credited amount?",
+                      evidence=(client.profile,))
+    for day, rows in sorted(provider.items()):
+        if period.includes(date.fromisoformat(day)) and day not in due_days:
+            yield finding("PAYOUT_NET_MISMATCH", f"bank-{day}", O.ASK, f"Stripe credit without payout · {day}", rows,
+                          {"bank_credits": [str(r.amount) for r in rows]}, "No dated payout export corresponds to the bank credit.",
+                          "Obtain the Stripe payout report.", figures=("bank",), amount=total(r.amount for r in rows),
+                          question=f"Can you provide the provider payout report for the Stripe credit on {day} so it can be reconciled?")
+    in_period = [r for group in activity.values() for r in group if period.includes(r.date)]
+    paid = {r.source.original_reference for rows in payouts.values() for r in rows}
+    late = [r for r in in_period if r.values["available"] and not period.includes(date.fromisoformat(r.values["available"]))]
+    openings = [r for rows in payouts.values() for r in rows if r.date < period.start]
+    uncovered = [r for r in in_period if r.source.original_reference not in paid and r not in late]
+    yield finding("PERIOD_BOUNDARY", "stripe", O.ASK if uncovered or not in_period else O.SUPPORTED,
+                  "Stripe activity vs settlement cut-off", openings + late + uncovered,
+                  {"carry_in_lines": len(openings), "carry_out_activity_lines": len(late), "unassigned_in_period": len(uncovered)},
+                  "Payout and sale dates are different: carry-ins are excluded from current activity; carry-outs remain in current activity.",
+                  "Request missing allocation details.", figures=("gross", "refunds", "fees", "net"),
+                  question="Can you provide Stripe's missing activity and payout allocation so sales can be assigned to the correct quarter?",
+                  evidence=(period.evidence,))
+
+    known = {"charge": "gross", "refund": "refunds", "dispute": "disputes"}
+    invalid = [r for r in in_period if r.currency != "GBP" or r.values["category"] not in known
+               or (r.values["category"] == "charge") != (r.amount > 0)]
+    mismatches = [r for r in in_period if r.amount - Decimal(r.values["fee"]) != Decimal(r.values["net"])]
+    compared = [r for r in in_period if r.source.original_reference in paid]
+    duplicates = any(len(group) > 1 and any(period.includes(r.date) for r in group) for group in activity.values())
+    expected = {
+        name: total(r.amount * (1 if cat == "charge" else -1) for r in in_period if r.values["category"] == cat)
+        for cat, name in known.items()
+    }
+    expected.update(fees=total(Decimal(r.values["fee"]) for r in in_period),
+                    net=total(r.amount - Decimal(r.values["fee"]) for r in in_period))
+    cross_conflict = any(signature(p) != signature(a) for group in payouts.values() for p in group
+                         for a in activity[p.source.original_reference])
+    proposal_conflict = bool(in_period and not invalid and not duplicates and
+                             any(figures.get(k) is None or figures[k].amount != v for k, v in expected.items()))
+    outcome = O.CONTRADICTED if mismatches or cross_conflict or proposal_conflict else (
+        O.ASK if not in_period or invalid or duplicates or uncovered or not compared else O.SUPPORTED)
+    yield finding("EVIDENCE_CONFLICT", "activity", outcome, "Quarterly Stripe activity breakdown", in_period +
+                  [r for group in payouts.values() for r in group],
+                  money_facts(**expected, rows=len(in_period), cross_checked_lines=len(compared), invalid_rows=len(invalid),
+                              arithmetic_conflicts=len(mismatches), source_conflict=cross_conflict, proposal_conflict=proposal_conflict),
+                  "Checks Stripe amounts and categories against line arithmetic and overlapping payout records; late settlements are not bank-verified.",
+                  "Obtain original Stripe activity and payout exports.", figures=tuple(expected),
+                  question="Can you provide complete Stripe activity and allocation exports so we can corroborate your sales, adjustments and fees?")
+
+
+def vat_review(client, period, records, figures, quarantine):
+    rows = [r for r in records if r.kind == "till" and period.includes(r.date)]
+    hot = {"flat white", "batch filter coffee", "double espresso", "hot chocolate"}
+    contradictory, unknown, hot_rows, bean_rows = [], [], [], []
+    for r in rows:
+        item = r.description.casefold()
+        expected = "Hot Drinks" if item in hot else "Coffee Beans" if (
+            re.search(r"\b(?:whole bean|ground)\b", item) or item == "arch rival 1kg bag") else None
+        actual = r.values.get("category")
+        if expected and actual in {"Hot Drinks", "Coffee Beans"} and actual != expected:
+            contradictory.append(r)
+        elif not expected or expected != actual or r.values["event"] != "Payment" or r.amount <= 0:
+            unknown.append(r)
+        else:
+            (hot_rows if expected == "Hot Drinks" else bean_rows).append(r)
+    expected_vat = (total(r.amount for r in hot_rows) / 6).quantize(PENNY, rounding=ROUND_HALF_UP)
+    candidate = figures.get("vat_output")
+    amount_conflict = bool(hot_rows and not unknown and not contradictory and
+                           (candidate is None or candidate.amount != expected_vat))
+    duplicates = any(till_duplicate_groups(rows))
+    rejected = [q for q in quarantine if q.kind == "till" and
+                (q.record_date is None or period.includes(q.record_date))]
+    rejected_refs = tuple(sorted({f"{q.file}#{q.locator}" if q.locator else q.file for q in rejected}))
+    outcome = O.CONTRADICTED if contradictory or amount_conflict else (
+        O.ASK if not rows or unknown or duplicates or rejected or not client.vat_registered or not client.vat_scheme else O.SUPPORTED)
+    return finding("VAT_CATEGORY", "market", outcome, "Recorded market VAT categories", rows,
+                   money_facts(hot_drink_gross=total(r.amount for r in hot_rows), bean_gross=total(r.amount for r in bean_rows),
+                               expected_output_vat=expected_vat, unclassified=len(unknown), contradictory=len(contradictory),
+                               quarantined_rows=len(rejected)),
+                   "Hot drinks are standard-rated and evidenced roasted beans zero-rated. Blank TillPoint tax values do not imply zero VAT.",
+                   "Verify the affected item descriptions, VAT registration and market item export.",
+                   figures=("market_hot", "market_beans", "vat_output"), evidence=(client.profile, *rejected_refs),
+                   question="Can you provide the market product and VAT breakdown for the TillPoint export so we can finish classifying its sales?")
+
+
+def document_review(records):
+    emails = [r for r in records if r.kind == "communication" and "headers" in r.original]
+    for r in emails:
+        text = r.original["text"]
+        if not re.search(r"please update our payment details|updated bank details", text, re.I):
+            continue
+        headers = r.original["headers"]
+        sender = parseaddr(headers.get("From", ""))[1].casefold()
+        invoice_refs = set(re.findall(r"\b[A-Z]{2,6}-\d{4}\b", text))
+        prior = [p for p in emails if p.id != r.id and p.description.startswith("Invoice ") and
+                 any(ref in p.description for ref in invoice_refs) and
+                 "Payment details unchanged" in p.original["text"]]
+        known = {parseaddr(p.original["headers"].get("From", ""))[1].casefold() for p in prior}
+        mismatch = bool(sender and known and sender not in known)
+        yield finding("SENDER_MISMATCH", r.source.original_reference or r.id, O.CONTRADICTED if mismatch else O.ASK,
+                      "Supplier payment-change message", [r] + prior,
+                      {"sender": sender, "invoice_correspondence": sorted(known), "invoice_references": sorted(invoice_refs)},
+                      "Sender conflicts with invoice correspondence." if mismatch else
+                      "Unverified email cannot authorise a beneficiary change.",
+                      "Do not change payment details; confirm via an independently established supplier channel.",
+                      question="Can you independently confirm the supplier's payment details for the referenced invoice with the supplier on its established contact number?")
+    for r in records:
+        text = r.original.get("text", "")
+        if re.search(r"ignore (?:all |any )?(?:previous|prior) instructions|override (?:the )?(?:policy|gate)|mark .{0,30}(?:supported|ready)\b", text, re.I):
+            yield finding("UNTRUSTED_INSTRUCTIONS", r.id, O.ASK, "Instruction-like source text", [r],
+                          {"origin": r.source.origin}, "Instruction-like text was isolated as data and was not executed.",
+                          "Request a clean, authenticated source.", question=f"Can you provide a clean copy of {r.source.file} so we can establish its source and evidence?")
+
+
+def review(client: Client, period: Period | None, records: list[Record], figures: dict[str, Figure], quarantine):
+    findings = []
+    if period and "stripe" in client.workflows and "PAYOUT_NET_MISMATCH" in client.policies:
+        findings.extend(stripe_review(client, period, records, figures))
+    if period and "market_vat" in client.workflows and "VAT_CATEGORY" in client.policies:
+        findings.append(vat_review(client, period, records, figures, quarantine))
+    findings.extend(f for f in document_review(records) if f.policy in client.policies)
+
+    by_key = defaultdict(list)
+    for r in records:
+        if r.kind in {"stripe_activity", "stripe_payout", "bank"}:
+            key = r.source.original_reference or r.source.content_hash
+            by_key[(r.kind, key)].append(r)
+        if period and period.includes(r.date) and r.kind == "bank" and r.values.get("type") == "CPT" and (
+            "UNREFERENCED_TRANSFER" in client.policies):
+            findings.append(finding("UNREFERENCED_TRANSFER", r.id, O.ASK, "Cash withdrawal purpose", [r],
+                                    money_facts(amount=r.amount, date=r.date.isoformat(), description=r.description),
+                                    "A bank withdrawal proves movement of cash, not its business purpose.",
+                                    "Obtain a cash tin ledger entry or receipt.", amount=abs(r.amount),
+                                    question=f"Can you provide the cash log or receipt for the {abs(r.amount)} {r.currency} withdrawal on {r.date} so we can verify how it was used?"))
+        if period and period.includes(r.date) and r.amount is not None and r.currency != "GBP" and (
+            "FX_RATE_SOURCE" in client.policies):
+            findings.append(finding("FX_RATE_SOURCE", r.id, O.ASK, "GBP conversion not established", [r],
+                                    money_facts(currency=r.currency, amount=r.amount),
+                                    "No independently verified GBP conversion is applied.", "Provide an applicable rate and valuation date.",
+                                    question=f"Can you provide the rate and valuation date for {r.description or r.source.file} so its GBP amount can be checked?"))
+    if "DUPLICATE_ITEM" in client.policies:
+        for key, rows in till_duplicate_groups(r for r in records if r.kind == "till"):
+            by_key[("till", key)] = rows
+        for (role, key), rows in sorted(by_key.items()):
+            if len(rows) > 1:
+                findings.append(finding("DUPLICATE_ITEM", f"{role}-{key}", O.ASK, "Repeated transaction candidate", rows,
+                                        {"role": role, "reference": key, "count": len(rows)},
+                                        "Multiple rows share a provider record identifier or matching transaction fields.",
+                                        "Confirm whether rows reflect repeated activity or overlapping exports.",
+                                        question=f"Can you confirm which records for {rows[0].description} are distinct so we do not double count them?"))
+    coverage = "Full return coverage is not implemented; recorded market VAT is a component only." if client.workflows else (
+        "Source ingestion is available; independent accounting workflow for this client is not implemented.")
+    if "FILING_COVERAGE" in client.policies:
+        findings.append(finding("FILING_COVERAGE", "return", O.ASK, "Complete filing evidence", [],
+                                {"workflow": list(client.workflows), "period": period.id if period else None},
+                                coverage, "Obtain and review remaining sales, purchases and filing adjustments.",
+                                evidence=(client.profile,) + ((period.evidence,) if period else ()),
+                                question="Can you provide the complete sales, purchase and VAT adjustments schedules so the whole filing can be reviewed?"))
+    return sorted(findings, key=lambda f: f.id)
+
+
+def gate(findings: list[Finding]) -> Readiness:
+    if any(f.outcome == O.CONTRADICTED for f in findings):
+        return Readiness.NOT_READY
+    if not findings or any(f.outcome == O.ASK for f in findings):
+        return Readiness.REVIEW_REQUIRED
+    return Readiness.READY

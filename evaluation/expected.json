@@ -1,0 +1,31 @@
+{
+  "source": "worked-examples/larkhall/tom-working-papers/Larkhall Working Papers Q2 Aug 2026.xlsx",
+  "quarter": {
+    "stripe_after_refunds_before_fees": {"cell": "W2 Sales!B6", "amount": "24375.00"},
+    "full_output_vat": {"cell": "W4 VAT return, Box 1", "amount": "3436.27"},
+    "full_market_output_vat": {"cell": "W2 Sales!D7", "amount": "1174.27"}
+  },
+  "payout": {
+    "date": "2026-07-03",
+    "reference": "W5 Queries!F5 / working papers PDF page 1 Q2",
+    "gross": "1920.00",
+    "refunds": "45.00",
+    "fees": "36.40",
+    "net": "1838.60"
+  },
+  "categories": {"Hot Drinks": "0.20", "Coffee Beans": "0.00"},
+  "mutations": {
+    "description": "ASK",
+    "booking_date": "ASK",
+    "amount": "CONTRADICTED",
+    "verified_export_conflict": "CONTRADICTED",
+    "duplicate": "ASK",
+    "reorder": "SUPPORTED",
+    "missing_account": "ASK",
+    "randomised_identifier": "ASK",
+    "swapped_supplier_sender": "CONTRADICTED",
+    "untrusted_instruction": "ASK",
+    "unknown_product": "ASK",
+    "wrong_vat_category": "CONTRADICTED"
+  }
+}
